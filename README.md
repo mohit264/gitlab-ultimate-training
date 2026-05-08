@@ -18,9 +18,9 @@ This repository is the companion resource for the **GitLab Ultimate DevSecOps Ma
 | M08 | Git Internals & Pack File Mechanics | Advanced Enterprise | 90 min | L4 — Expert |
 | M09 | Gitaly Architecture & gRPC | Advanced Enterprise | 90 min | L4 — Expert |
 | M10 | Praefect High Availability | Advanced Enterprise | 90 min | L4 — Expert |
-| M11 | Hands-On Labs (3 Labs) | Labs | 180 min | L3–L4 Applied |
+| M11 | Hands-On Labs (9 Labs) | Labs | 570 min | L2–L4 Applied |
 
-**Total Duration:** ~12 hours (excluding breaks)
+**Total Duration:** ~21 hours (excluding breaks)
 
 ---
 
@@ -148,7 +148,7 @@ gitlab-ultimate-training/
 │       └── 02-prometheus-alerts.yml
 │
 └── m11-labs/
-    ├── README.md                     # Lab overview and environment setup
+    ├── README.md                     # Lab overview, environment setup, all 9 checklists
     ├── lab1-repo-hardening/
     │   ├── README.md
     │   ├── CODEOWNERS
@@ -158,11 +158,55 @@ gitlab-ultimate-training/
     │   ├── README.md
     │   └── solution/
     │       └── .gitlab-ci.yml
-    └── lab3-compliance-framework/
+    ├── lab3-compliance-framework/
+    │   ├── README.md
+    │   └── solution/
+    │       ├── compliance-pipeline.yml
+    │       └── scan-execution-policy.yml
+    ├── lab4-gitlab-duo/
+    │   ├── README.md
+    │   └── solution/
+    │       ├── duo-trust-evaluation-checklist.md
+    │       ├── duo-chat-prompts.md
+    │       ├── vulnerable-app.py
+    │       └── failing-pipeline.yml
+    ├── lab5-sbom-license-compliance/
+    │   ├── README.md
+    │   └── solution/
+    │       ├── .gitlab-ci.yml
+    │       ├── license-approval-policy.yml
+    │       ├── sample-requirements.txt
+    │       └── sbom-interpretation-guide.md
+    ├── lab6-dag-pipeline-optimization/
+    │   ├── README.md
+    │   └── solution/
+    │       ├── baseline-pipeline.yml
+    │       ├── optimized-dag-pipeline.yml
+    │       ├── parent-backend-pipeline.yml
+    │       └── parent-frontend-pipeline.yml
+    ├── lab7-git-internals-exploration/
+    │   ├── README.md
+    │   └── solution/
+    │       ├── inspect-objects.sh
+    │       ├── read-pack-index.py
+    │       └── pack-analysis.sh
+    ├── lab8-praefect-failover-simulation/
+    │   ├── README.md
+    │   └── solution/
+    │       ├── docker-compose.yml
+    │       ├── praefect-lab.toml
+    │       ├── gitaly-node-1.toml
+    │       ├── gitaly-node-2.toml
+    │       ├── gitaly-node-3.toml
+    │       ├── init-postgres.sql
+    │       ├── failover-runbook.md
+    │       └── prometheus-queries.md
+    └── lab9-value-stream-tracing/
         ├── README.md
         └── solution/
-            ├── compliance-pipeline.yml
-            └── scan-execution-policy.yml
+            ├── value-stream-metrics-reference.md
+            ├── soc2-evidence-mapping.md
+            └── audit-event-export-guide.md
 ```
 
 ---

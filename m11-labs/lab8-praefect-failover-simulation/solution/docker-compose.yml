@@ -1,0 +1,193 @@
+---
+# docker-compose.yml — Praefect HA Lab Cluster
+#
+# This compose file creates a complete Praefect HA environment:
+#   - PostgreSQL 14 (replication state database)
+#   - Praefect (proxy + coordinator)
+#   - gitaly-1 (primary Gitaly node)
+#   - gitaly-2 (secondary Gitaly node)
+#   - gitaly-3 (secondary Gitaly node)
+#
+# Usage:
+#   docker compose up -d            # Start all services
+#   docker compose ps               # Check status
+#   docker compose logs -f praefect # Follow Praefect logs
+#   docker compose down -v          # Tear down and remove volumes
+#
+# Port mapping (host:container):
+#   5432:5432  — PostgreSQL (for direct psql access from host)
+#   2305:2305  — Praefect gRPC endpoint (git operations route through here)
+#   8075:8075  — Gitaly node 1 gRPC
+#   8076:8076  — Gitaly node 2 gRPC
+#   8077:8077  — Gitaly node 3 gRPC
+#
+# Authentication tokens (lab only — NOT for production):
+#   Praefect internal token: praefect-internal-lab-token-2024
+#   Gitaly auth token:       gitaly-auth-lab-token-2024
+#   PostgreSQL password:     praefect-db-password
+
+version: "3.8"
+
+networks:
+  praefect-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+
+volumes:
+  postgres-data:
+    driver: local
+  gitaly1-data:
+    driver: local
+  gitaly2-data:
+    driver: local
+  gitaly3-data:
+    driver: local
+  praefect-config:
+    driver: local
+
+services:
+
+  # ─────────────────────────────────────────────────────────────────
+  # PostgreSQL — Praefect's replication state store
+  # Stores: replication_queue, storage_repositories (generation numbers),
+  #         node_status, repositories, transaction records
+  # ─────────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:14-alpine
+    container_name: praefect-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: praefect_production
+      POSTGRES_USER: praefect
+      POSTGRES_PASSWORD: praefect-db-password
+      POSTGRES_INITDB_ARGS: "--encoding=UTF-8 --lc-collate=C --lc-ctype=C"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./init-postgres.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    ports:
+      - "5432:5432"
+    networks:
+      praefect-net:
+        ipv4_address: 172.30.0.10
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U praefect -d praefect_production"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  # ─────────────────────────────────────────────────────────────────
+  # Praefect — The HA proxy and coordinator
+  # All git operations (clone/fetch/push) route through Praefect.
+  # Praefect determines the primary Gitaly node and routes writes to it,
+  # then queues replication jobs to secondaries.
+  # ─────────────────────────────────────────────────────────────────
+  praefect:
+    image: gitlab/gitaly:latest
+    container_name: praefect-node
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      gitaly-1:
+        condition: service_healthy
+      gitaly-2:
+        condition: service_healthy
+      gitaly-3:
+        condition: service_healthy
+    environment:
+      PRAEFECT_CONFIG_FILE: /etc/praefect/praefect.toml
+    volumes:
+      - ./praefect-lab.toml:/etc/praefect/praefect.toml:ro
+      - praefect-config:/var/opt/praefect
+    ports:
+      - "2305:2305"
+    networks:
+      praefect-net:
+        ipv4_address: 172.30.0.20
+    command: ["/usr/local/bin/praefect", "-config", "/etc/praefect/praefect.toml"]
+    healthcheck:
+      test: ["CMD-SHELL", "/usr/local/bin/praefect -config /etc/praefect/praefect.toml dial-nodes 2>&1 | grep -q 'OK\\|success'"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  # ─────────────────────────────────────────────────────────────────
+  # Gitaly Node 1 — Primary
+  # Handles all write operations routed by Praefect.
+  # Stores repositories under /var/opt/gitlab/git-data/repositories
+  # ─────────────────────────────────────────────────────────────────
+  gitaly-1:
+    image: gitlab/gitaly:latest
+    container_name: gitaly-node-1
+    restart: unless-stopped
+    environment:
+      GITALY_CONFIG_FILE: /etc/gitaly/config.toml
+    volumes:
+      - ./gitaly-node-1.toml:/etc/gitaly/config.toml:ro
+      - gitaly1-data:/var/opt/gitlab/git-data
+    ports:
+      - "8075:8075"
+    networks:
+      praefect-net:
+        ipv4_address: 172.30.0.31
+    command: ["/usr/local/bin/gitaly", "/etc/gitaly/config.toml"]
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z localhost 8075 || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  # ─────────────────────────────────────────────────────────────────
+  # Gitaly Node 2 — Secondary
+  # ─────────────────────────────────────────────────────────────────
+  gitaly-2:
+    image: gitlab/gitaly:latest
+    container_name: gitaly-node-2
+    restart: unless-stopped
+    environment:
+      GITALY_CONFIG_FILE: /etc/gitaly/config.toml
+    volumes:
+      - ./gitaly-node-2.toml:/etc/gitaly/config.toml:ro
+      - gitaly2-data:/var/opt/gitlab/git-data
+    ports:
+      - "8076:8076"
+    networks:
+      praefect-net:
+        ipv4_address: 172.30.0.32
+    command: ["/usr/local/bin/gitaly", "/etc/gitaly/config.toml"]
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z localhost 8076 || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  # ─────────────────────────────────────────────────────────────────
+  # Gitaly Node 3 — Secondary
+  # ─────────────────────────────────────────────────────────────────
+  gitaly-3:
+    image: gitlab/gitaly:latest
+    container_name: gitaly-node-3
+    restart: unless-stopped
+    environment:
+      GITALY_CONFIG_FILE: /etc/gitaly/config.toml
+    volumes:
+      - ./gitaly-node-3.toml:/etc/gitaly/config.toml:ro
+      - gitaly3-data:/var/opt/gitlab/git-data
+    ports:
+      - "8077:8077"
+    networks:
+      praefect-net:
+        ipv4_address: 172.30.0.33
+    command: ["/usr/local/bin/gitaly", "/etc/gitaly/config.toml"]
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z localhost 8077 || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 15s

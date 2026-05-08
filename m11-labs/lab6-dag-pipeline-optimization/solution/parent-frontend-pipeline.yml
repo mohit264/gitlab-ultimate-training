@@ -1,0 +1,118 @@
+# parent-frontend-pipeline.yml — Frontend Child Pipeline
+#
+# This is a child pipeline triggered by the parent .gitlab-ci.yml
+# when changes are detected in the frontend/ directory.
+#
+# Usage in parent pipeline:
+#   trigger-frontend:
+#     stage: trigger
+#     trigger:
+#       include: ci/parent-frontend-pipeline.yml
+#       strategy: depend
+#     rules:
+#       - changes:
+#           - frontend/**/*
+#
+# The frontend child pipeline is completely independent from the backend
+# child pipeline. Both can run simultaneously on the same commit,
+# each in their own pipeline execution context.
+
+stages:
+  - install
+  - build
+  - test
+  - security
+
+variables:
+  FRONTEND_ARTIFACT: "frontend-build.tar.gz"
+  NODE_ENV: "production"
+
+install-deps:
+  stage: install
+  image: node:20-slim
+  script:
+    - echo "[frontend-child] Installing npm dependencies..."
+    - sleep 60
+    - echo "[frontend-child] npm ci complete. $(wc -l < package-lock.json) packages resolved."
+  cache:
+    key: "$CI_COMMIT_REF_SLUG-npm"
+    paths:
+      - node_modules/
+  artifacts:
+    paths:
+      - node_modules/
+    expire_in: 1 hour
+
+build-frontend:
+  stage: build
+  image: node:20-slim
+  needs:
+    - job: install-deps
+      artifacts: true
+  script:
+    - echo "[frontend-child] Transpiling TypeScript with tsc..."
+    - sleep 60
+    - echo "[frontend-child] Bundling with webpack/esbuild..."
+    - sleep 60
+    - echo "[frontend-child] Optimizing static assets (images, fonts)..."
+    - sleep 60
+    - echo "[frontend-child] Frontend build complete. Bundle size: 347 KB gzipped."
+    - mkdir -p public
+    - echo "frontend-$CI_COMMIT_SHORT_SHA" > public/version.txt
+    - tar -czf $FRONTEND_ARTIFACT public/
+  artifacts:
+    paths:
+      - $FRONTEND_ARTIFACT
+    expire_in: 2 hours
+
+test-unit-frontend:
+  stage: test
+  image: node:20-slim
+  needs:
+    - job: install-deps
+      artifacts: true
+  script:
+    - echo "[frontend-child] Running Jest unit tests..."
+    - sleep 120
+    - echo "[frontend-child] Running snapshot tests..."
+    - sleep 30
+    - echo "[frontend-child] Frontend tests passed. Coverage: 79% (300 tests)"
+  coverage: '/Coverage: (\d+%)/'
+  artifacts:
+    reports:
+      coverage_report:
+        coverage_format: cobertura
+        path: coverage.xml
+    when: always
+
+test-visual-regression:
+  stage: test
+  image: mcr.microsoft.com/playwright:v1.42.0-jammy
+  needs:
+    - job: build-frontend
+      artifacts: true
+  script:
+    - echo "[frontend-child] Extracting build artifacts..."
+    - tar -xzf $FRONTEND_ARTIFACT
+    - echo "[frontend-child] Running Playwright visual regression tests..."
+    - sleep 90
+    - echo "[frontend-child] Visual regression tests passed. 0 diffs above threshold."
+  allow_failure: true  # Visual regression failures are informational, not blocking
+
+security-frontend:
+  stage: security
+  image: node:20-slim
+  needs: []  # Independent — starts immediately alongside install
+  script:
+    - echo "[frontend-child] Running npm audit for known CVEs..."
+    - sleep 30
+    - echo "[frontend-child] Running ESLint security plugin analysis..."
+    - sleep 60
+    - echo "[frontend-child] Running Semgrep on JavaScript/TypeScript sources..."
+    - sleep 60
+    - echo "[frontend-child] Frontend security scan complete. No high/critical findings."
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - when: never
+  allow_failure: false

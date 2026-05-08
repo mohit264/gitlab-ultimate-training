@@ -1,0 +1,154 @@
+# .gitlab-ci.yml — Lab 5: SBOM Generation & License Compliance
+#
+# This pipeline demonstrates:
+#   1. Dependency Scanning (Gemnasium scanner) for known CVEs
+#   2. License Scanning to detect SPDX licence identifiers per dependency
+#   3. CycloneDX SBOM generation as a downloadable artifact
+#
+# Both scanning templates report results to the GitLab Security Dashboard
+# via the artifacts:reports: keys. The generate-sbom job produces a
+# standalone CycloneDX JSON file suitable for external supply chain tooling.
+
+stages:
+  - install
+  - test
+  - security
+  - sbom
+
+variables:
+  # Use pip cache to speed up repeated runs
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  # Disable pip version warning noise in job logs
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+cache:
+  key: "$CI_COMMIT_REF_SLUG"
+  paths:
+    - .cache/pip
+    - venv/
+
+# ─────────────────────────────────────────────────────
+# Stage: install
+# ─────────────────────────────────────────────────────
+
+install-deps:
+  stage: install
+  image: python:3.11-slim
+  script:
+    - python -m venv venv
+    - venv/bin/pip install --upgrade pip --quiet
+    - venv/bin/pip install -r requirements.txt --quiet
+    - venv/bin/pip list --format=freeze > installed-packages.txt
+  artifacts:
+    paths:
+      - venv/
+      - installed-packages.txt
+    expire_in: 1 hour
+
+# ─────────────────────────────────────────────────────
+# Stage: test
+# ─────────────────────────────────────────────────────
+
+unit-test:
+  stage: test
+  image: python:3.11-slim
+  needs: [install-deps]
+  script:
+    - venv/bin/pip install pytest --quiet
+    - |
+      # Minimal smoke test — in a real project, run your full test suite here
+      python3 -c "import flask; import requests; print('Import check passed')"
+  coverage: '/TOTAL.*\s+(\d+%)$/'
+
+# ─────────────────────────────────────────────────────
+# Stage: security
+# GitLab-maintained templates handle job creation automatically.
+# The DS_DEFAULT_ANALYZERS variable controls which Gemnasium analyzers run.
+# ─────────────────────────────────────────────────────
+
+include:
+  # Dependency Scanning — detects known CVEs in requirements.txt packages
+  # Reports to: gl-dependency-scanning-report.json
+  - template: Security/Dependency-Scanning.gitlab-ci.yml
+
+  # License Scanning — identifies SPDX licence identifiers for each dependency
+  # Reports to: gl-license-scanning-report.json
+  - template: Security/License-Scanning.gitlab-ci.yml
+
+  # SAST — static analysis of the Python source in src/
+  - template: Security/SAST.gitlab-ci.yml
+
+# Override variables for the included templates to target our requirements file
+gemnasium-python-dependency_scanning:
+  variables:
+    DS_EXCLUDED_ANALYZERS: "bundler-audit,retire.js,gemnasium"
+    GEMNASIUM_DB_LOCAL_PATH: ""
+
+# Run security scans only on MR pipelines to avoid duplicating on every push
+dependency_scanning:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+license_scanning:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# ─────────────────────────────────────────────────────
+# Stage: sbom
+# Generates a CycloneDX SBOM using cyclonedx-py.
+# The output sbom.json is a full CycloneDX v1.4 document covering
+# all direct and transitive dependencies.
+# ─────────────────────────────────────────────────────
+
+generate-sbom:
+  stage: sbom
+  image: python:3.11-slim
+  needs: [install-deps]
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script:
+    # Install cyclonedx-bom — the official CycloneDX Python generator
+    - pip install cyclonedx-bom --quiet
+
+    # Generate the SBOM from the installed environment
+    # --format json           — CycloneDX JSON v1.4 format
+    # --schema-version 1.4    — explicit schema version for tooling compatibility
+    # --output sbom.json      — output file path
+    - >
+      cyclonedx-py environment
+      --format json
+      --schema-version 1.4
+      --output sbom.json
+
+    # Print summary statistics about the generated SBOM
+    - |
+      echo "=== SBOM Summary ==="
+      python3 - << 'PYEOF'
+      import json
+      with open("sbom.json") as f:
+          sbom = json.load(f)
+      components = sbom.get("components", [])
+      print(f"Total components: {len(components)}")
+      licences = {}
+      for comp in components:
+          for lic in comp.get("licenses", []):
+              lid = lic.get("license", {}).get("id", "UNKNOWN")
+              licences[lid] = licences.get(lid, 0) + 1
+      print("Licence distribution:")
+      for lic_id, count in sorted(licences.items()):
+          print(f"  {lic_id}: {count} package(s)")
+      PYEOF
+    - echo "=== Sample component entry ==="
+    - python3 -c "import json; sbom=json.load(open('sbom.json')); print(json.dumps(sbom['components'][0], indent=2))"
+
+  artifacts:
+    name: "sbom-${CI_PROJECT_NAME}-${CI_COMMIT_SHORT_SHA}"
+    paths:
+      - sbom.json
+    expire_in: 30 days
+    # GitLab 15.7+ can parse cyclonedx SBOMs via the dependency_scanning report type
+    reports:
+      cyclonedx: sbom.json

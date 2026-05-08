@@ -1,0 +1,39 @@
+# gitaly-node-3.toml — Gitaly Configuration for Node 3 (Secondary)
+#
+# Node 3 is the second secondary in the lab cluster. Having a third
+# Gitaly node provides:
+#   1. A tiebreaker for split-brain scenarios (odd number of nodes)
+#   2. Read distribution: Praefect can spread reads across nodes 2 and 3
+#      while node 1 handles writes, reducing primary load
+#   3. Higher fault tolerance: the cluster can survive any single node failure
+#
+# Changes from node 1/2:
+#   - listen_addr port: 8077
+#   - storage name: "gitaly-3"
+#   - prometheus port: 9238
+
+socket_path = ""
+listen_addr = "0.0.0.0:8077"
+
+[auth]
+token = "gitaly-auth-lab-token-2024"
+transitioning = false
+
+[[storage]]
+name = "gitaly-3"
+path = "/var/opt/gitlab/git-data/repositories"
+
+[git]
+bin_path = "/usr/lib/gitaly/git/bin/git"
+
+prometheus_listen_addr = "0.0.0.0:9238"
+
+[logging]
+format = "json"
+level = "info"
+dir = "/var/log/gitlab/gitaly"
+
+[pack_objects_cache]
+enabled = true
+dir = "/var/opt/gitlab/git-data/gitaly/tmp/pack-objects-cache"
+max_age = "5m"

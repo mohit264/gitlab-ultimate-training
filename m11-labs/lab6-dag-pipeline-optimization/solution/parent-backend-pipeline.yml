@@ -1,0 +1,96 @@
+# parent-backend-pipeline.yml — Backend Child Pipeline
+#
+# This is a child pipeline triggered by the parent .gitlab-ci.yml
+# when changes are detected in the backend/ directory.
+#
+# Usage in parent pipeline:
+#   trigger-backend:
+#     stage: trigger
+#     trigger:
+#       include: ci/parent-backend-pipeline.yml
+#       strategy: depend
+#     rules:
+#       - changes:
+#           - backend/**/*
+#
+# Child pipelines run in a separate pipeline context. They:
+#   - Have their own pipeline visualization
+#   - Inherit CI/CD variables from the parent project
+#   - Run on the same commit SHA as the parent
+#   - Report status back to the parent trigger job
+
+stages:
+  - build
+  - test
+  - security
+
+variables:
+  BACKEND_ARTIFACT: "backend-build.tar.gz"
+
+build-backend:
+  stage: build
+  image: python:3.11-slim
+  script:
+    - echo "[backend-child] Building backend application..."
+    - sleep 30
+    - echo "[backend-child] Code generation pass..."
+    - sleep 30
+    - echo "[backend-child] Packaging..."
+    - sleep 60
+    - echo "[backend-child] Backend build complete."
+    - mkdir -p dist
+    - echo "backend-$CI_COMMIT_SHORT_SHA" > dist/backend-version.txt
+    - tar -czf $BACKEND_ARTIFACT dist/
+  artifacts:
+    paths:
+      - $BACKEND_ARTIFACT
+    expire_in: 2 hours
+
+test-unit-backend:
+  stage: test
+  image: python:3.11-slim
+  needs:
+    - job: build-backend
+      artifacts: true
+  script:
+    - echo "[backend-child] Extracting build artifacts..."
+    - tar -xzf $BACKEND_ARTIFACT
+    - echo "[backend-child] Running backend unit tests..."
+    - sleep 120
+    - echo "[backend-child] Coverage report generation..."
+    - sleep 60
+    - echo "[backend-child] Backend tests passed. Coverage: 84%"
+  coverage: '/Coverage: (\d+%)/'
+  artifacts:
+    reports:
+      coverage_report:
+        coverage_format: cobertura
+        path: coverage.xml
+    when: always
+
+test-integration-backend:
+  stage: test
+  image: python:3.11-slim
+  needs:
+    - job: build-backend
+      artifacts: true
+  script:
+    - echo "[backend-child] Running backend integration tests against mock DB..."
+    - sleep 90
+    - echo "[backend-child] Database integration tests passed."
+
+security-backend:
+  stage: security
+  image: python:3.11-slim
+  needs: []  # Independent — can start at pipeline launch alongside build
+  script:
+    - echo "[backend-child] Running SAST on backend Python code..."
+    - sleep 90
+    - echo "[backend-child] Running dependency vulnerability scan (pip-audit)..."
+    - sleep 60
+    - echo "[backend-child] Backend security scan complete. No critical findings."
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - when: never
+  allow_failure: false

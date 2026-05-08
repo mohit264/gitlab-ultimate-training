@@ -1,0 +1,240 @@
+# optimized-dag-pipeline.yml — DAG Pipeline (After Optimization)
+#
+# ═══════════════════════════════════════════════════════════════
+# DEPENDENCY GRAPH (ASCII)
+# ═══════════════════════════════════════════════════════════════
+#
+#  t=0                    t=3m        t=8m        t=12m  t=14m      t=22m
+#   │                      │           │           │      │          │
+#   ├─ build-backend ──────┤           │           │      │          │
+#   │      [3 min]         └── test-unit-backend   │      │          │
+#   │                              [5 min] ────────┤      │          │
+#   │                                              │      │          │
+#   ├─ build-frontend ─────┤           │           ├── build-docker  │
+#   │      [3 min]         └── test-unit-frontend  │    [4 min] ─────┤
+#   │                              [5 min] ────────┘                 │
+#   │                                                     deploy-staging
+#   │                                                       [2 min] ─┤
+#   │                                                                 │
+#   └─ security-scan ───────────────────────────────────────         └── integration-test
+#           [6 min]                                                         [8 min]
+#
+# ═══════════════════════════════════════════════════════════════
+# DURATION ANALYSIS
+# ═══════════════════════════════════════════════════════════════
+#
+#  Sequential pipeline duration:  28 minutes
+#
+#  Critical path (DAG):
+#    build-backend (3) → test-unit-backend (5) → build-docker (4)
+#    → deploy-staging (2) → integration-test (8) = 22 minutes
+#
+#  Parallel path (does NOT extend critical path):
+#    security-scan (6 min) runs alongside the first 6 min of the critical path.
+#    It completes at t=6, before build-docker starts at t=8.
+#
+#  Optimized pipeline duration:  22 minutes
+#  Time saved:                   6 minutes (21% reduction)
+#
+#  Note: build-frontend path is also 22 min (identical to build-backend path)
+#  The two paths are balanced — neither is the bottleneck over the other.
+# ═══════════════════════════════════════════════════════════════
+
+# Stages are kept for logical grouping and GitLab UI display.
+# With needs: defined on all jobs, stage ordering is NOT enforced.
+# Jobs run as soon as their needs are satisfied.
+stages:
+  - build
+  - test
+  - security
+  - assemble
+  - deploy
+  - integration
+
+variables:
+  BACKEND_ARTIFACT: "backend-build.tar.gz"
+  FRONTEND_ARTIFACT: "frontend-build.tar.gz"
+  DOCKER_IMAGE: "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA"
+
+# ─────────────────────────────────────────────────────
+# Jobs with no 'needs:' start immediately at t=0
+# ─────────────────────────────────────────────────────
+
+build-backend:
+  stage: build
+  image: python:3.11-slim
+  # No 'needs:' — starts at t=0
+  script:
+    - echo "[build-backend] Compiling backend application..."
+    - sleep 30
+    - echo "[build-backend] Running code generation..."
+    - sleep 30
+    - echo "[build-backend] Packaging artifacts..."
+    - sleep 60
+    - echo "[build-backend] Build complete."
+    - mkdir -p dist
+    - echo "backend-build-$CI_COMMIT_SHORT_SHA" > dist/backend-version.txt
+    - tar -czf $BACKEND_ARTIFACT dist/
+  artifacts:
+    paths:
+      - $BACKEND_ARTIFACT
+    expire_in: 1 hour
+
+build-frontend:
+  stage: build
+  image: node:20-slim
+  # No 'needs:' — starts at t=0, parallel with build-backend
+  script:
+    - echo "[build-frontend] Installing npm dependencies..."
+    - sleep 60
+    - echo "[build-frontend] Transpiling TypeScript..."
+    - sleep 60
+    - echo "[build-frontend] Generating static assets..."
+    - sleep 60
+    - echo "[build-frontend] Build complete."
+    - mkdir -p public
+    - echo "frontend-build-$CI_COMMIT_SHORT_SHA" > public/version.txt
+    - tar -czf $FRONTEND_ARTIFACT public/
+  artifacts:
+    paths:
+      - $FRONTEND_ARTIFACT
+    expire_in: 1 hour
+
+security-scan:
+  stage: security
+  image: python:3.11-slim
+  # No 'needs:' — starts at t=0, parallel with both build jobs.
+  # In the sequential pipeline this job waited 8 min (build + test stages)
+  # before it could start. In the DAG, it starts immediately and completes
+  # at t=6min, before build-docker even starts.
+  script:
+    - echo "[security-scan] Running SAST analysis..."
+    - sleep 120
+    - echo "[security-scan] Running dependency vulnerability scan..."
+    - sleep 120
+    - echo "[security-scan] Running secret detection..."
+    - sleep 60
+    - echo "[security-scan] No critical findings. Scan complete."
+  rules:
+    # Run on all MR pipelines
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    # Run on the default branch after merge
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    # Skip on developer feature branch pushes (not MR-associated)
+    - when: never
+
+# ─────────────────────────────────────────────────────
+# Jobs that start after their specific upstream job completes
+# ─────────────────────────────────────────────────────
+
+test-unit-backend:
+  stage: test
+  image: python:3.11-slim
+  needs:
+    # Starts as soon as build-backend finishes (t≈3min).
+    # Does NOT wait for build-frontend or the security stage.
+    - job: build-backend
+      artifacts: true   # Download the backend build artifact
+  script:
+    - echo "[test-unit-backend] Extracting build artifacts..."
+    - tar -xzf $BACKEND_ARTIFACT
+    - echo "[test-unit-backend] Running backend unit test suite..."
+    - sleep 120
+    - echo "[test-unit-backend] Generating coverage report..."
+    - sleep 60
+    - echo "[test-unit-backend] Coverage: 84% — PASS"
+    - echo "[test-unit-backend] All 200 tests passed."
+  coverage: '/Coverage: (\d+%)/'
+
+test-unit-frontend:
+  stage: test
+  image: node:20-slim
+  needs:
+    # Starts as soon as build-frontend finishes (t≈3min).
+    # Runs in parallel with test-unit-backend.
+    - job: build-frontend
+      artifacts: true
+  script:
+    - echo "[test-unit-frontend] Extracting build artifacts..."
+    - tar -xzf $FRONTEND_ARTIFACT
+    - echo "[test-unit-frontend] Running frontend unit test suite..."
+    - sleep 150
+    - echo "[test-unit-frontend] Snapshot tests..."
+    - sleep 30
+    - echo "[test-unit-frontend] Coverage: 79% — PASS"
+    - echo "[test-unit-frontend] All 300 tests passed."
+
+build-docker:
+  stage: assemble
+  image: docker:24-dind
+  services:
+    - docker:24-dind
+  needs:
+    # Starts as soon as BOTH build jobs are complete AND BOTH unit test jobs
+    # are complete. We need both build artifacts for the Docker image,
+    # and we want to confirm tests pass before creating the production image.
+    # Does NOT wait for security-scan (security runs independently in parallel).
+    - job: build-backend
+      artifacts: true
+    - job: build-frontend
+      artifacts: true
+    - job: test-unit-backend
+      artifacts: false  # We don't need test artifacts, just need it to succeed
+    - job: test-unit-frontend
+      artifacts: false
+  script:
+    - echo "[build-docker] Logging into GitLab Container Registry..."
+    - echo "$CI_REGISTRY_PASSWORD" | docker login $CI_REGISTRY -u $CI_REGISTRY_USER --password-stdin
+    - echo "[build-docker] Building multi-stage Docker image..."
+    - sleep 120
+    - echo "[build-docker] Running container structure tests..."
+    - sleep 60
+    - echo "[build-docker] Pushing image to registry..."
+    - sleep 60
+    - echo "[build-docker] Image pushed: $DOCKER_IMAGE"
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+
+deploy-staging:
+  stage: deploy
+  image: alpine:3.19
+  needs:
+    # Starts as soon as build-docker completes.
+    # Does NOT wait for security-scan (security failure would not block deploy
+    # in this configuration — adjust if your policy requires it).
+    - job: build-docker
+      artifacts: false
+  environment:
+    name: staging
+    url: https://staging.example.com
+  script:
+    - echo "[deploy-staging] Applying Kubernetes manifests to staging cluster..."
+    - sleep 60
+    - echo "[deploy-staging] Waiting for pods to reach Running state..."
+    - sleep 60
+    - echo "[deploy-staging] Staging deployment complete: https://staging.example.com"
+
+integration-test:
+  stage: integration
+  image: python:3.11-slim
+  needs:
+    # The final integration test waits for all preceding work to complete.
+    # deploy-staging ensures the environment is ready.
+    # test-unit-* ensure we don't run integration tests against broken code.
+    - job: deploy-staging
+      artifacts: false
+    - job: test-unit-backend
+      artifacts: false
+    - job: test-unit-frontend
+      artifacts: false
+  script:
+    - echo "[integration-test] Waiting for staging to stabilize..."
+    - sleep 30
+    - echo "[integration-test] Running end-to-end API tests..."
+    - sleep 120
+    - echo "[integration-test] Running browser automation tests..."
+    - sleep 150
+    - echo "[integration-test] Running performance baseline tests..."
+    - sleep 120
+    - echo "[integration-test] All integration tests passed."
+  allow_failure: false

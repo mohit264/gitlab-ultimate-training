@@ -1,0 +1,103 @@
+# license-approval-policy.yml — GitLab License Approval Policy
+#
+# Apply this policy at: Project > Security & Compliance > Policies > New policy
+# > License approval policy > Edit as YAML
+#
+# This policy enforces software licence compliance by:
+#   - DENYING merge requests that introduce GPL-3.0, AGPL-3.0, or LGPL-2.1 dependencies
+#   - ALLOWING merge requests that use only permissive (MIT, Apache-2.0, BSD) dependencies
+#   - Requiring a maintainer approval for any exception to the denied list
+#
+# SPDX identifiers used below are from https://spdx.org/licenses/
+# Ensure your licence scanner is reporting standard SPDX identifiers.
+
+---
+name: License Compliance Policy — Copyleft Denial
+description: >
+  Prevents the introduction of copyleft-licensed dependencies that are
+  incompatible with the project's commercial licensing model.
+  Denied licences require documented exception approval by a maintainer.
+  Reviewed and approved by: Legal Team, 2026-05-08.
+enabled: true
+
+# Rules evaluate in order. The first matching rule wins.
+rules:
+  # Rule 1: Deny strong copyleft licences unconditionally.
+  # These licences impose viral distribution requirements that are
+  # incompatible with distributing the application as a commercial product.
+  - name: Deny strong copyleft licences
+    type: license_finding
+    match_on_inclusion: true
+    license_types:
+      # GNU General Public License v3.0 — requires all derivative works
+      # to be distributed under GPL-3.0 (viral copyleft)
+      - GPL-3.0
+      - GPL-3.0-only
+      - GPL-3.0-or-later
+      # GNU Affero General Public License v3.0 — extends GPL-3.0 to cover
+      # network-based use; any SaaS product using AGPL-3.0 code must also
+      # release its source under AGPL-3.0
+      - AGPL-3.0
+      - AGPL-3.0-only
+      - AGPL-3.0-or-later
+    actions:
+      type: require_approval
+      approvals_required: 1
+      user_approvers: []
+      # Any maintainer of the project can approve an exception
+      group_approvers: []
+      roles:
+        - maintainer
+
+  # Rule 2: Deny weak copyleft licences where dynamic linking does not apply.
+  # LGPL-2.1 is acceptable only when the dependency is used as a shared
+  # library (dynamically linked). For statically linked or embedded use,
+  # LGPL-2.1 has the same viral effect as GPL.
+  - name: Deny LGPL-2.1 (static/embedded use)
+    type: license_finding
+    match_on_inclusion: true
+    license_types:
+      - LGPL-2.1
+      - LGPL-2.1-only
+      - LGPL-2.1-or-later
+    actions:
+      type: require_approval
+      approvals_required: 1
+      roles:
+        - maintainer
+
+  # Rule 3: Explicitly allow permissive licences.
+  # These licences impose no distribution or source-disclosure requirements.
+  # They are pre-approved and require no additional review.
+  - name: Allow permissive licences (pre-approved)
+    type: license_finding
+    match_on_inclusion: false
+    license_types:
+      - MIT
+      - Apache-2.0
+      - BSD-2-Clause
+      - BSD-3-Clause
+      - ISC
+      - Unlicense
+      - CC0-1.0
+      - Python-2.0
+    actions:
+      type: require_approval
+      approvals_required: 0
+
+  # Rule 4: Require maintainer review for any licence not in the above lists.
+  # This covers rare or custom licences that the policy author did not
+  # anticipate (e.g., proprietary licences, EUPL, MPL-2.0).
+  - name: Review required for unlisted licences
+    type: license_finding
+    match_on_inclusion: true
+    license_types:
+      - MPL-2.0
+      - EUPL-1.2
+      - CDDL-1.0
+      - EPL-2.0
+    actions:
+      type: require_approval
+      approvals_required: 1
+      roles:
+        - maintainer

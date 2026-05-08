@@ -1,0 +1,68 @@
+# failing-pipeline.yml
+# Used in Lab 4, Step 6 — Root Cause Analysis exercise.
+# This pipeline is DELIBERATELY broken. The unit-test job will fail because
+# the install step does not install the test dependency (pytest-flask) before
+# running the tests. Use GitLab Duo Root Cause Analysis to diagnose the failure.
+#
+# After completing the RCA exercise, fix the pipeline by adding the missing
+# dependency to the pip install command in the unit-test job.
+
+stages:
+  - lint
+  - unit-test
+  - sast
+
+variables:
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+
+cache:
+  paths:
+    - .cache/pip
+
+lint:
+  stage: lint
+  image: python:3.11-slim
+  script:
+    - pip install flake8 --quiet
+    - flake8 vulnerable-app.py --max-line-length=120 --ignore=E501,W503
+  allow_failure: true
+
+unit-test:
+  stage: unit-test
+  image: python:3.11-slim
+  script:
+    # BUG: pytest-flask is not installed, but the test file imports it.
+    # The correct install command should be:
+    #   pip install pytest flask pytest-flask --quiet
+    - pip install pytest flask --quiet
+    - |
+      cat > test_vulnerable_app_quick.py << 'EOF'
+      import pytest
+      from pytest_flask.plugin import live_server  # noqa: F401 — this import causes the failure
+      from vulnerable_app import app, process_report
+
+      @pytest.fixture
+      def client():
+          app.config["TESTING"] = True
+          with app.test_client() as client:
+              yield client
+
+      def test_process_report_empty_list():
+          result = process_report([], user_id=1)
+          assert result["status"] == "empty"
+
+      def test_process_report_none_input():
+          result = process_report(None, user_id=1)
+          assert result["status"] == "null_input"
+
+      def test_process_report_valid():
+          data = [{"id": "r1", "value": 10}]
+          result = process_report(data, user_id=1)
+          assert result["status"] == "ok"
+          assert len(result["results"]) == 1
+          assert result["results"][0]["processed_value"] == 11.0
+      EOF
+    - pytest test_vulnerable_app_quick.py -v
+
+include:
+  - template: Security/SAST.gitlab-ci.yml

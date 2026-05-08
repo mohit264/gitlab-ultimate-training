@@ -1,0 +1,114 @@
+# praefect-lab.toml — Praefect Configuration for the Lab Cluster
+#
+# This configuration is designed for the Docker Compose lab environment.
+# Service names (gitaly-1, gitaly-2, gitaly-3, postgres) resolve to container
+# IP addresses within the Docker Compose network (praefect-net).
+#
+# IMPORTANT: The auth_token values here are for the lab only.
+# Production configurations must use secrets management (GitLab Secrets,
+# Vault, or environment variable injection) — never commit real tokens.
+#
+# Configuration reference:
+#   https://docs.gitlab.com/ee/administration/gitaly/praefect.html
+
+# ── Praefect listener ──────────────────────────────────────────────────────
+# Praefect listens on this address for all incoming gRPC connections.
+# GitLab Rails routes all git operations to this address.
+listen_addr = "0.0.0.0:2305"
+
+# ── Prometheus metrics ─────────────────────────────────────────────────────
+# Expose Prometheus metrics for replication lag, queue depth, node health
+prometheus_listen_addr = "0.0.0.0:9652"
+
+# ── Authentication ─────────────────────────────────────────────────────────
+# The auth_token is used by clients (GitLab Rails) to authenticate to Praefect.
+# It must match the gitaly_token in GitLab's gitlab.rb configuration.
+[auth]
+token = "praefect-internal-lab-token-2024"
+transitioning = false
+
+# ── PostgreSQL — Replication State Database ────────────────────────────────
+# Praefect stores all replication state, generation numbers, and node health
+# in PostgreSQL. This is the source of truth for the cluster.
+#
+# connection_count: pool size per Praefect process. Start with 20 for a
+# 3-node cluster; scale up based on replication throughput.
+[database]
+host = "postgres"
+port = 5432
+user = "praefect"
+password = "praefect-db-password"
+dbname = "praefect_production"
+sslmode = "disable"
+
+[database.session_pooled]
+host = "postgres"
+port = 5432
+user = "praefect"
+password = "praefect-db-password"
+dbname = "praefect_production"
+sslmode = "disable"
+
+# ── Virtual Storage: default ───────────────────────────────────────────────
+# A virtual storage is the logical name that GitLab Rails uses to reference
+# a cluster of Gitaly nodes. "default" is the conventional name.
+#
+# default_replication_factor: number of copies to maintain (including primary).
+# With 3 nodes and factor 3, every write is replicated to all 3 nodes.
+# With factor 2, only 2 of 3 nodes have each repository at any time.
+[[virtual_storage]]
+name = "default"
+default_replication_factor = 3
+
+# ── Node: gitaly-1 (Primary) ───────────────────────────────────────────────
+# The 'primary' field in git operations is determined dynamically by Praefect
+# based on generation numbers. The node listed first here has no special
+# significance for primary election — Praefect elects based on the database.
+[[virtual_storage.node]]
+storage = "gitaly-1"
+address = "tcp://gitaly-1:8075"
+# Each Gitaly node must have the same token configured in its gitaly config.toml
+token = "gitaly-auth-lab-token-2024"
+
+# ── Node: gitaly-2 (Secondary) ────────────────────────────────────────────
+[[virtual_storage.node]]
+storage = "gitaly-2"
+address = "tcp://gitaly-2:8076"
+token = "gitaly-auth-lab-token-2024"
+
+# ── Node: gitaly-3 (Secondary) ────────────────────────────────────────────
+[[virtual_storage.node]]
+storage = "gitaly-3"
+address = "tcp://gitaly-3:8077"
+token = "gitaly-auth-lab-token-2024"
+
+# ── Failover ──────────────────────────────────────────────────────────────
+# election_strategy: "per_repository" means each repository can have a
+# different primary node. This provides better load distribution but requires
+# failover to be done per-repository.
+#
+# "per_repository" is the recommended strategy for GitLab 14.0+.
+# The older "sql" strategy elected a single primary for all repositories.
+[failover]
+enabled = true
+election_strategy = "per_repository"
+
+# ── Replication ────────────────────────────────────────────────────────────
+# reconciliation_scheduling_interval: how often Praefect checks for
+# repositories that are not at the target replication factor and schedules
+# catch-up replication. "1m" means every 60 seconds.
+#
+# In production, this can be set lower (e.g., "10s") for faster recovery
+# at the cost of higher PostgreSQL query rate.
+[reconciliation]
+scheduling_interval = "1m"
+histogram_buckets = [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0]
+
+# ── Logging ───────────────────────────────────────────────────────────────
+[logging]
+format = "json"
+level = "info"
+
+# ── gRPC Latency Histogram Buckets (Prometheus) ────────────────────────────
+[grpc_latency_buckets]
+buckets = [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0, 30.0]

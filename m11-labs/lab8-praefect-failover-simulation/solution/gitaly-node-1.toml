@@ -1,0 +1,71 @@
+# gitaly-node-1.toml — Gitaly Configuration for Node 1 (Primary)
+#
+# Node 1 is the initial primary in the lab cluster. After a failover,
+# it may become a secondary and eventually be promoted again.
+#
+# In a production deployment, the only differences between node configs
+# are: the listen address/port and the storage paths.
+# The auth_token must be identical across all nodes.
+#
+# Configuration reference:
+#   https://docs.gitlab.com/ee/administration/gitaly/reference.html
+
+# ── Socket / gRPC listener ────────────────────────────────────────────────
+# Gitaly listens on this address. Praefect connects to it using this address.
+# In Docker Compose, each node uses a different port (8075, 8076, 8077)
+# to allow host-level port mapping.
+socket_path = ""
+listen_addr = "0.0.0.0:8075"
+
+# ── Authentication ────────────────────────────────────────────────────────
+# This token must match the token configured for this node in praefect.toml.
+# All Gitaly nodes in a cluster share the same token value.
+[auth]
+token = "gitaly-auth-lab-token-2024"
+transitioning = false
+
+# ── TLS (disabled for lab) ────────────────────────────────────────────────
+# In production, use TLS to encrypt Praefect ↔ Gitaly communication.
+# [tls]
+# certificate_path = "/etc/gitlab/ssl/gitaly.crt"
+# key_path = "/etc/gitlab/ssl/gitaly.key"
+
+# ── Storage ───────────────────────────────────────────────────────────────
+# The storage name must match the storage name used in praefect.toml.
+# path is the filesystem location where repository data is stored.
+# In Docker Compose, this maps to the gitaly1-data volume.
+[[storage]]
+name = "gitaly-1"
+path = "/var/opt/gitlab/git-data/repositories"
+
+# ── Git ───────────────────────────────────────────────────────────────────
+# bin_path: path to the git binary Gitaly will use for git operations.
+# Gitaly bundles its own git; this path is set automatically in the official
+# container image.
+[git]
+bin_path = "/usr/lib/gitaly/git/bin/git"
+
+# ── Prometheus metrics ────────────────────────────────────────────────────
+prometheus_listen_addr = "0.0.0.0:9236"
+
+# ── Logging ───────────────────────────────────────────────────────────────
+[logging]
+format = "json"
+level = "info"
+# dir: path where Gitaly writes its own log files (in addition to stdout)
+dir = "/var/log/gitlab/gitaly"
+
+# ── Hooks ─────────────────────────────────────────────────────────────────
+# In production GitLab Omnibus, gitlab_shell_path points to the gitlab-shell
+# installation that handles post-receive hooks (issue auto-close, CI triggers).
+# For the lab, this is not configured — repository operations work without hooks.
+# [hooks]
+# custom_hooks_dir = "/var/opt/gitlab/gitaly/custom_hooks"
+
+# ── Pack objects cache ─────────────────────────────────────────────────────
+# The pack objects cache reduces CPU usage for repeated git clone/fetch
+# operations on popular repositories by caching the pack output.
+[pack_objects_cache]
+enabled = true
+dir = "/var/opt/gitlab/git-data/gitaly/tmp/pack-objects-cache"
+max_age = "5m"

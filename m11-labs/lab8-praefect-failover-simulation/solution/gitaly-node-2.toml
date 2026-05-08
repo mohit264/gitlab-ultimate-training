@@ -1,0 +1,36 @@
+# gitaly-node-2.toml — Gitaly Configuration for Node 2 (Secondary)
+#
+# Node 2 is a secondary in the lab cluster. It receives all writes via
+# Praefect's replication queue after the primary (node 1) processes them.
+#
+# This file is structurally identical to gitaly-node-1.toml except for:
+#   - listen_addr port: 8076 (vs. 8075 for node 1)
+#   - storage name: "gitaly-2" (must match praefect.toml)
+#   - storage path: same base path, but different volume mount
+#   - prometheus port: 9237 (vs. 9236 for node 1)
+
+socket_path = ""
+listen_addr = "0.0.0.0:8076"
+
+[auth]
+token = "gitaly-auth-lab-token-2024"
+transitioning = false
+
+[[storage]]
+name = "gitaly-2"
+path = "/var/opt/gitlab/git-data/repositories"
+
+[git]
+bin_path = "/usr/lib/gitaly/git/bin/git"
+
+prometheus_listen_addr = "0.0.0.0:9237"
+
+[logging]
+format = "json"
+level = "info"
+dir = "/var/log/gitlab/gitaly"
+
+[pack_objects_cache]
+enabled = true
+dir = "/var/opt/gitlab/git-data/gitaly/tmp/pack-objects-cache"
+max_age = "5m"

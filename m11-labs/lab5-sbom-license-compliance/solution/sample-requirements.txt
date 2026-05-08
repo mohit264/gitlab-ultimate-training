@@ -1,0 +1,68 @@
+# requirements.txt — Sample Python application dependencies for Lab 5
+#
+# This file contains a realistic mix of licences to demonstrate GitLab's
+# License Scanning and SBOM generation capabilities.
+#
+# Licence annotations are provided as comments for lab reference.
+# In a production project, licence information comes from the scanner,
+# not from comments — do not rely on comments for compliance decisions.
+#
+# SPDX Licence Summary for this file:
+#   Apache-2.0: requests, certifi, charset-normalizer, packaging
+#   MIT:        flask, click, itsdangerous, werkzeug, markupsafe, jinja2
+#   BSD-2-Clause: idna, urllib3
+#   ISC:        (transitively pulled by various packages)
+#   GPL-3.0:    PyGithub [DELIBERATE — triggers licence policy violation]
+
+# ── Web framework (MIT) ──────────────────────────────────────────────────────
+# Flask 3.0.x is MIT licensed. It brings in Werkzeug, Jinja2, Click,
+# MarkupSafe, and itsdangerous as mandatory transitive dependencies.
+flask==3.0.3
+
+# ── HTTP client (Apache-2.0) ─────────────────────────────────────────────────
+# requests is Apache-2.0. It transitively requires urllib3 (MIT/Apache dual),
+# certifi (MPL-2.0, though in practice treated as a data package), and
+# charset-normalizer (MIT).
+requests==2.31.0
+
+# ── TOTP / OTP library (MIT) ─────────────────────────────────────────────────
+# pyotp generates time-based one-time passwords. MIT licensed.
+pyotp==2.9.0
+
+# ── Cryptography toolkit (Apache-2.0 / BSD dual) ─────────────────────────────
+# cryptography provides low-level crypto primitives. Dual licensed under
+# Apache-2.0 and BSD-3-Clause; effectively Apache-2.0 for practical purposes.
+cryptography==42.0.5
+
+# ── Data validation (MIT) ────────────────────────────────────────────────────
+# pydantic for data validation and settings management. MIT licensed.
+pydantic==2.6.4
+
+# ── Date/time utilities (Apache-2.0) ─────────────────────────────────────────
+# python-dateutil for flexible date parsing. Apache-2.0 licensed.
+python-dateutil==2.9.0
+
+# ── Environment variable management (BSD-3-Clause) ───────────────────────────
+# python-dotenv loads .env files. BSD-3-Clause licensed.
+python-dotenv==1.0.1
+
+# ── Structured logging (MIT) ─────────────────────────────────────────────────
+# structlog for structured, context-enriched logging. MIT licensed.
+structlog==24.1.0
+
+# ── CLI tooling (MIT) ────────────────────────────────────────────────────────
+# click is used by Flask internally and also available for CLI scripts. MIT.
+click==8.1.7
+
+# ── DELIBERATE GPL-3.0 VIOLATION ─────────────────────────────────────────────
+# PyGithub is licensed under GNU Lesser General Public License v3.0 (LGPL-3.0)
+# which GitLab's scanner will detect as GPL-3.0 family.
+# This package is included intentionally to trigger the licence policy
+# violation configured in license-approval-policy.yml.
+#
+# In a real project, using PyGithub in a distributed commercial product
+# requires legal review to confirm LGPL-3.0 is acceptable under your
+# distribution model (dynamic vs. static linking considerations).
+#
+# LICENCE: LGPL-3.0 → triggers GPL-3.0 family denial rule
+PyGithub==2.3.0

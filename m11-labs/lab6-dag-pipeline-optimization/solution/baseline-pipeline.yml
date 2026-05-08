@@ -1,0 +1,189 @@
+# baseline-pipeline.yml — Sequential Pipeline (Before Optimization)
+#
+# This is the BEFORE state. All jobs run strictly in stage order.
+# Jobs within the same stage run in parallel, but no stage starts
+# until ALL jobs in the previous stage have completed.
+#
+# Total sequential duration: ~28 minutes
+#   Stage build:        3 min  (backend + frontend run in parallel within stage)
+#   Stage test:         5 min  (backend test + frontend test run in parallel)
+#   Stage security:     6 min
+#   Stage docker:       4 min
+#   Stage deploy:       2 min
+#   Stage integration:  8 min
+#   ─────────────────────────
+#   TOTAL:             28 min
+#
+# Problem: security-scan does not need any build output, yet it waits for
+# the entire 'test' stage (5 min) before it can start. And build-docker
+# waits for the full security stage even though it doesn't use security output.
+# The DAG version in optimized-dag-pipeline.yml eliminates these false waits.
+
+stages:
+  - build
+  - test
+  - security
+  - docker
+  - deploy
+  - integration
+
+variables:
+  BACKEND_ARTIFACT: "backend-build.tar.gz"
+  FRONTEND_ARTIFACT: "frontend-build.tar.gz"
+  DOCKER_IMAGE: "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA"
+
+# ─────────────────────────────────────────────────────
+# Stage 1: build (~3 min — both jobs run in parallel within this stage)
+# ─────────────────────────────────────────────────────
+
+build-backend:
+  stage: build
+  image: python:3.11-slim
+  script:
+    - echo "[build-backend] Compiling backend application..."
+    - echo "[build-backend] Installing build dependencies..."
+    - sleep 30   # Simulates: pip install + compile step
+    - echo "[build-backend] Running code generation..."
+    - sleep 30   # Simulates: protobuf generation, asset compilation
+    - echo "[build-backend] Packaging artifacts..."
+    - sleep 60   # Simulates: creating distribution archive
+    - echo "[build-backend] Build complete."
+    - mkdir -p dist
+    - echo "backend-build-$CI_COMMIT_SHORT_SHA" > dist/backend-version.txt
+    - tar -czf $BACKEND_ARTIFACT dist/
+  artifacts:
+    paths:
+      - $BACKEND_ARTIFACT
+    expire_in: 1 hour
+
+build-frontend:
+  stage: build
+  image: node:20-slim
+  script:
+    - echo "[build-frontend] Installing npm dependencies..."
+    - sleep 60   # Simulates: npm ci (cold cache)
+    - echo "[build-frontend] Transpiling TypeScript..."
+    - sleep 60   # Simulates: tsc + webpack/esbuild
+    - echo "[build-frontend] Generating static assets..."
+    - sleep 60   # Simulates: CSS minification, image optimization
+    - echo "[build-frontend] Build complete."
+    - mkdir -p public
+    - echo "frontend-build-$CI_COMMIT_SHORT_SHA" > public/version.txt
+    - tar -czf $FRONTEND_ARTIFACT public/
+  artifacts:
+    paths:
+      - $FRONTEND_ARTIFACT
+    expire_in: 1 hour
+
+# ─────────────────────────────────────────────────────
+# Stage 2: test (~5 min — both jobs run in parallel within this stage)
+# NOTE: This stage must wait for ALL of stage 'build' to finish,
+# even though test-unit-backend only needs build-backend output.
+# ─────────────────────────────────────────────────────
+
+test-unit-backend:
+  stage: test
+  image: python:3.11-slim
+  script:
+    - echo "[test-unit-backend] Extracting build artifacts..."
+    - tar -xzf $BACKEND_ARTIFACT
+    - echo "[test-unit-backend] Running backend unit test suite..."
+    - sleep 120  # Simulates: running ~200 unit tests
+    - echo "[test-unit-backend] Generating coverage report..."
+    - sleep 60   # Simulates: coverage.py report generation
+    - echo "[test-unit-backend] Coverage: 84% — PASS"
+    - echo "[test-unit-backend] All 200 tests passed."
+  needs: []  # This will be populated in the DAG version
+  coverage: '/Coverage: (\d+%)/'
+
+test-unit-frontend:
+  stage: test
+  image: node:20-slim
+  script:
+    - echo "[test-unit-frontend] Extracting build artifacts..."
+    - tar -xzf $FRONTEND_ARTIFACT
+    - echo "[test-unit-frontend] Running frontend unit test suite..."
+    - sleep 150  # Simulates: Jest running ~300 component tests
+    - echo "[test-unit-frontend] Snapshot tests..."
+    - sleep 30   # Simulates: visual regression snapshots
+    - echo "[test-unit-frontend] Coverage: 79% — PASS"
+    - echo "[test-unit-frontend] All 300 tests passed."
+  needs: []  # This will be populated in the DAG version
+
+# ─────────────────────────────────────────────────────
+# Stage 3: security (~6 min)
+# NOTE: In this sequential version, security-scan sits here waiting for
+# the entire test stage, even though it needs NO output from test or build.
+# In the DAG version, it starts immediately at pipeline launch.
+# ─────────────────────────────────────────────────────
+
+security-scan:
+  stage: security
+  image: python:3.11-slim
+  script:
+    - echo "[security-scan] Running SAST analysis..."
+    - sleep 120  # Simulates: semgrep scanning source tree
+    - echo "[security-scan] Running dependency vulnerability scan..."
+    - sleep 120  # Simulates: Gemnasium/npm audit
+    - echo "[security-scan] Running secret detection..."
+    - sleep 60   # Simulates: trufflehog/gitleaks
+    - echo "[security-scan] No critical findings. Scan complete."
+  allow_failure: false
+
+# ─────────────────────────────────────────────────────
+# Stage 4: docker (~4 min)
+# ─────────────────────────────────────────────────────
+
+build-docker:
+  stage: docker
+  image: docker:24-dind
+  services:
+    - docker:24-dind
+  script:
+    - echo "[build-docker] Logging into GitLab Container Registry..."
+    - echo "$CI_REGISTRY_PASSWORD" | docker login $CI_REGISTRY -u $CI_REGISTRY_USER --password-stdin
+    - echo "[build-docker] Building multi-stage Docker image..."
+    - sleep 120  # Simulates: docker build with layer caching miss
+    - echo "[build-docker] Running container structure tests..."
+    - sleep 60   # Simulates: container-structure-test validation
+    - echo "[build-docker] Pushing image to registry..."
+    - sleep 60   # Simulates: docker push (multi-layer)
+    - echo "[build-docker] Image pushed: $DOCKER_IMAGE"
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+
+# ─────────────────────────────────────────────────────
+# Stage 5: deploy (~2 min)
+# ─────────────────────────────────────────────────────
+
+deploy-staging:
+  stage: deploy
+  image: alpine:3.19
+  environment:
+    name: staging
+    url: https://staging.example.com
+  script:
+    - echo "[deploy-staging] Applying Kubernetes manifests to staging cluster..."
+    - sleep 60   # Simulates: kubectl apply + rollout status
+    - echo "[deploy-staging] Waiting for pods to reach Running state..."
+    - sleep 60   # Simulates: readiness probe wait
+    - echo "[deploy-staging] Staging deployment complete: https://staging.example.com"
+
+# ─────────────────────────────────────────────────────
+# Stage 6: integration (~8 min)
+# ─────────────────────────────────────────────────────
+
+integration-test:
+  stage: integration
+  image: python:3.11-slim
+  script:
+    - echo "[integration-test] Waiting for staging to stabilize..."
+    - sleep 30
+    - echo "[integration-test] Running end-to-end API tests..."
+    - sleep 120  # Simulates: pytest against live staging API
+    - echo "[integration-test] Running browser automation tests..."
+    - sleep 150  # Simulates: Playwright/Selenium test suite
+    - echo "[integration-test] Running performance baseline tests..."
+    - sleep 120  # Simulates: k6 load test (baseline only)
+    - echo "[integration-test] All integration tests passed."
+  allow_failure: false
