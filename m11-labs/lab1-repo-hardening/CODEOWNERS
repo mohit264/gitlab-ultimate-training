@@ -1,0 +1,80 @@
+# =============================================================================
+# CODEOWNERS — Lab 1: Repository Hardening
+# =============================================================================
+# This is the solution CODEOWNERS file for Lab 1.
+# It demonstrates a small web application repository structure.
+#
+# Assumed directory structure:
+#   src/          Application source code
+#   tests/        Test files
+#   docs/         Documentation
+#   infra/        Infrastructure as code
+#   .gitlab-ci.yml  CI pipeline configuration
+#   CODEOWNERS    This file
+#   README.md     Project documentation
+#
+# In a real project, replace @platform-team, @backend-team etc. with
+# actual GitLab group paths like @mycompany/platform-engineering.
+# For training, use your own username: @yourusername
+# =============================================================================
+
+# ─── Default Owner ───────────────────────────────────────────────────────────
+# All files not matched by a more specific rule below require @platform-team approval.
+# This is a safety net — no file should be unowned in a hardened repository.
+*                               @platform-team
+
+# ─── CI/CD Configuration ─────────────────────────────────────────────────────
+# The pipeline definition and this CODEOWNERS file itself are highly sensitive.
+# Any modification requires the platform team's approval.
+# This prevents a developer from removing security scans or lowering approval bars.
+/.gitlab-ci.yml                 @platform-team
+/CODEOWNERS                     @platform-team
+
+# ─── Application Source Code ─────────────────────────────────────────────────
+# Backend source code is owned by the backend team.
+/src/                           @backend-team
+
+# Authentication and session management — security team co-review required.
+# Any change to login flows, password handling, or JWT logic needs security sign-off.
+/src/auth/                      @backend-team @security-team
+/src/session/                   @backend-team @security-team
+
+# ─── Tests ───────────────────────────────────────────────────────────────────
+# Test files are owned by whoever wrote the corresponding source code.
+# Backend team owns unit and integration tests.
+/tests/unit/                    @backend-team
+/tests/integration/             @backend-team
+
+# Security-specific tests require security team review.
+/tests/security/                @security-team @backend-team
+
+# ─── Documentation ───────────────────────────────────────────────────────────
+# Documentation is primarily owned by the author, with the platform team
+# ensuring technical accuracy for infrastructure docs.
+/docs/                          @backend-team
+/docs/architecture/             @platform-team @backend-team
+/docs/security/                 @security-team
+
+# ─── Infrastructure ──────────────────────────────────────────────────────────
+# All infrastructure changes must be approved by the infrastructure team.
+# This includes Terraform, Kubernetes manifests, and Helm charts.
+/infra/                         @platform-team
+
+# IAM roles and security group changes require additional security review.
+/infra/iam/                     @platform-team @security-team
+/infra/security-groups/         @platform-team @security-team
+
+# ─── Dependency Files ────────────────────────────────────────────────────────
+# Dependency updates can introduce vulnerabilities.
+# Both the backend team (functionality) and security team (CVEs) must review.
+/requirements.txt               @backend-team @security-team
+/requirements-dev.txt           @backend-team
+/package.json                   @backend-team @security-team
+/package-lock.json              @backend-team
+
+# ─── Root-Level Files ─────────────────────────────────────────────────────────
+# README and project-level configuration files
+/README.md                      @backend-team @platform-team
+/.env.example                   @platform-team @security-team
+/Dockerfile                     @platform-team @security-team
+/docker-compose.yml             @platform-team

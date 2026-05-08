@@ -1,0 +1,237 @@
+# =============================================================================
+# M04 Example 01: Basic GitLab CI/CD Pipeline
+# =============================================================================
+# This pipeline demonstrates the foundational concepts of GitLab CI:
+#   - Stage definitions and execution order
+#   - Multiple jobs per stage (run in parallel)
+#   - Docker image selection per job
+#   - Artifacts: persist files between stages
+#   - Cache: speed up repeated dependency installs
+#   - before_script / after_script: setup and teardown
+#   - Job-level environment variables
+#
+# Assumed project: a Python Django web application with pytest tests
+# =============================================================================
+
+# ─── Stage Definitions ───────────────────────────────────────────────────────
+# Stages run in the order defined here. All jobs in a stage run in parallel.
+# If any job in a stage fails, subsequent stages are skipped.
+stages:
+  - build
+  - test
+  - deploy
+
+# ─── Global Variables ────────────────────────────────────────────────────────
+# These variables are available in all jobs. Can be overridden at the job level.
+variables:
+  PYTHON_VERSION: "3.12"
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.pip-cache"
+  DJANGO_SETTINGS_MODULE: "myapp.settings.ci"
+
+# ─── Default Settings ────────────────────────────────────────────────────────
+# Apply to all jobs unless explicitly overridden.
+default:
+  image: python:${PYTHON_VERSION}-slim
+  # before_script runs before each job's main script
+  before_script:
+    - python --version
+    - pip install --quiet --upgrade pip
+  # Retry failed jobs once (useful for transient network failures)
+  retry:
+    max: 1
+    when:
+      - runner_system_failure
+      - stuck_or_timeout_failure
+
+# ─── Cache Configuration ─────────────────────────────────────────────────────
+# Cache speeds up pipelines by persisting the pip download cache between runs.
+# Key: when the cache key changes (e.g., requirements.txt changes), cache is
+# invalidated and rebuilt. This ensures we don't use stale cached packages.
+.python_cache: &python_cache
+  cache:
+    key:
+      files:
+        - requirements.txt
+        - requirements-dev.txt
+    paths:
+      - .pip-cache/
+    policy: pull-push   # pull existing cache at start, push updates at end
+
+# =============================================================================
+# STAGE: build
+# =============================================================================
+
+build-app:
+  stage: build
+  <<: *python_cache
+  script:
+    # Install application dependencies
+    - pip install --cache-dir $PIP_CACHE_DIR -r requirements.txt
+    # Compile Python bytecode to catch syntax errors early
+    - python -m compileall myapp/
+    # Collect static files (Django-specific)
+    - python manage.py collectstatic --noinput
+  # Artifacts: files preserved from this job and passed to downstream jobs.
+  # Without artifacts, each job starts with a fresh checkout.
+  artifacts:
+    # expire_in: how long GitLab keeps this artifact. Default is 30 days.
+    # Use shorter values for transient build outputs, longer for release artifacts.
+    expire_in: 1 hour
+    paths:
+      # Pass the collected static files to the deploy job
+      - staticfiles/
+    # reports: special artifact types that GitLab parses and displays in the UI
+    reports:
+      # dotenv: expose variables from this job to downstream jobs
+      dotenv: build.env
+  after_script:
+    # Capture the Git SHA for use in downstream jobs via dotenv artifact
+    - echo "BUILD_SHA=$CI_COMMIT_SHORT_SHA" > build.env
+    - echo "BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> build.env
+
+build-assets:
+  stage: build
+  # Override the default Python image with Node for this specific job
+  image: node:20-alpine
+  # This job runs in parallel with build-app (same stage)
+  script:
+    - npm ci --prefer-offline
+    - npm run build
+  cache:
+    key:
+      files:
+        - package-lock.json
+    paths:
+      - node_modules/
+      - .npm/
+  artifacts:
+    expire_in: 1 hour
+    paths:
+      - dist/
+
+# =============================================================================
+# STAGE: test
+# =============================================================================
+
+unit-tests:
+  stage: test
+  <<: *python_cache
+  # needs: [] means: don't wait for any job — start as soon as possible.
+  # Without this, test jobs would wait for ALL build stage jobs by default.
+  # Here we keep default stage ordering for simplicity; see 02-dag-pipeline.yml
+  # for the DAG approach with explicit needs:.
+  script:
+    - pip install --cache-dir $PIP_CACHE_DIR -r requirements.txt -r requirements-dev.txt
+    - pytest tests/unit/ --tb=short --junitxml=reports/junit.xml --cov=myapp --cov-report=xml:reports/coverage.xml
+  artifacts:
+    when: always  # Always upload test reports, even if tests fail
+    expire_in: 1 week
+    reports:
+      # junit: GitLab parses this and displays individual test results in the MR
+      junit: reports/junit.xml
+      # coverage_report: GitLab parses this and shows coverage % in the MR
+      coverage_report:
+        coverage_format: cobertura
+        path: reports/coverage.xml
+  # coverage: regex to extract coverage % from job output (displayed in MR widget)
+  coverage: '/TOTAL.*\s+(\d+%)$/'
+
+integration-tests:
+  stage: test
+  # This job needs a PostgreSQL database available
+  services:
+    # Services are additional containers that run alongside the job container.
+    # They are accessible via their name as a hostname.
+    - name: postgres:15-alpine
+      alias: postgres
+  variables:
+    # Configure the postgres service container
+    POSTGRES_DB: myapp_test
+    POSTGRES_USER: myapp
+    POSTGRES_PASSWORD: testpassword123
+    # Tell the Django app where to find the test database
+    DATABASE_URL: "postgresql://myapp:testpassword123@postgres/myapp_test"
+  script:
+    - pip install --cache-dir $PIP_CACHE_DIR -r requirements.txt -r requirements-dev.txt
+    - python manage.py migrate --run-syncdb
+    - pytest tests/integration/ --tb=short --junitxml=reports/integration-junit.xml
+  artifacts:
+    when: always
+    expire_in: 1 week
+    reports:
+      junit: reports/integration-junit.xml
+
+lint-and-format:
+  stage: test
+  script:
+    - pip install --cache-dir $PIP_CACHE_DIR ruff black isort mypy
+    # ruff: fast Python linter
+    - ruff check myapp/ --output-format=gitlab > reports/ruff-report.json || true
+    # black: code formatting check (--check does not modify files)
+    - black --check myapp/
+    # isort: import ordering check
+    - isort --check-only myapp/
+    # mypy: static type checking
+    - mypy myapp/ --ignore-missing-imports
+  artifacts:
+    when: always
+    expire_in: 1 week
+    reports:
+      # codequality: GitLab displays code quality findings in the MR diff
+      codequality: reports/ruff-report.json
+  allow_failure: true  # Don't block deployment for style issues (adjust per team policy)
+
+# =============================================================================
+# STAGE: deploy
+# =============================================================================
+
+deploy-staging:
+  stage: deploy
+  image: alpine:3.19
+  # Only run on the main branch (not on feature branches or MRs)
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script:
+    - apk add --no-cache curl
+    - echo "Deploying commit $CI_COMMIT_SHORT_SHA to staging..."
+    # Example: trigger a deployment via an external API (Heroku, Render, Fly.io, etc.)
+    - |
+      curl --fail --silent \
+        --header "Authorization: Bearer $DEPLOY_API_TOKEN" \
+        --header "Content-Type: application/json" \
+        --data "{\"ref\": \"$CI_COMMIT_SHA\", \"environment\": \"staging\"}" \
+        "$DEPLOY_API_URL"
+  # environment: links this deployment to a GitLab environment record.
+  # This enables the deployment history, rollback, and "Open" link in the UI.
+  environment:
+    name: staging
+    url: https://staging.myapp.example.com
+  # This job depends on all test jobs — if any test fails, deploy is skipped.
+  needs:
+    - job: unit-tests
+    - job: integration-tests
+    - job: build-app
+      artifacts: true  # Pull the staticfiles/ artifact from build-app
+
+deploy-production:
+  stage: deploy
+  image: alpine:3.19
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      # when: manual means this job is shown in the UI but must be triggered manually.
+      # The pipeline is blocked at this point until a human clicks "Run".
+      when: manual
+  script:
+    - apk add --no-cache curl
+    - echo "Deploying $CI_COMMIT_SHORT_SHA to production..."
+    - |
+      curl --fail --silent \
+        --header "Authorization: Bearer $DEPLOY_API_TOKEN" \
+        --header "Content-Type: application/json" \
+        --data "{\"ref\": \"$CI_COMMIT_SHA\", \"environment\": \"production\"}" \
+        "$DEPLOY_API_URL"
+  environment:
+    name: production
+    url: https://myapp.example.com
+  needs:
+    - job: deploy-staging  # Production deploy requires successful staging deploy

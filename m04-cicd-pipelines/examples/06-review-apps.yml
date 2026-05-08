@@ -1,0 +1,247 @@
+# =============================================================================
+# M04 Example 06: Review Apps with Dynamic Environments
+# =============================================================================
+# Review Apps create an ephemeral, live deployment of your application for
+# every merge request. Reviewers can click "View App" in the MR to open the
+# actual running application — not just read code.
+#
+# Architecture in this example:
+#   - Application is a containerised Node.js web app
+#   - Review apps are deployed to a Kubernetes cluster
+#   - Each MR gets a unique subdomain: https://<branch-slug>.review.example.com
+#   - When the MR is closed/merged, the review environment is torn down
+#
+# Prerequisites:
+#   - KUBE_CONFIG or KUBE_CONTEXT CI variable with access to review cluster
+#   - REVIEW_DOMAIN CI variable (e.g., "review.example.com")
+#   - Registry access configured
+#
+# Key concepts demonstrated:
+#   1. Dynamic environment name using $CI_COMMIT_REF_SLUG
+#   2. Dynamic environment URL
+#   3. on_stop: reference to cleanup job
+#   4. environment: action: stop on the cleanup job
+#   5. Rules to scope review apps to MR pipelines only
+# =============================================================================
+
+stages:
+  - build
+  - test
+  - review
+  - staging
+  - production
+
+variables:
+  DOCKER_REGISTRY: registry.gitlab.com
+  APP_IMAGE: $CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA
+  # CI_COMMIT_REF_SLUG: the branch name, lowercased and with non-alphanumeric
+  # characters replaced by hyphens. Safe for use in URLs and resource names.
+  # Example: feature/PROJ-123-add-login → feature-proj-123-add-login
+  REVIEW_DOMAIN: review.example.com
+
+# =============================================================================
+# STAGE: build
+# =============================================================================
+
+build-image:
+  stage: build
+  image: docker:24-dind
+  services:
+    - docker:24-dind
+  variables:
+    DOCKER_BUILDKIT: "1"
+  script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+    - |
+      docker build \
+        --tag $APP_IMAGE \
+        --build-arg GIT_SHA=$CI_COMMIT_SHA \
+        --build-arg BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
+        .
+    - docker push $APP_IMAGE
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# =============================================================================
+# STAGE: test
+# =============================================================================
+
+test:
+  stage: test
+  image: node:20-alpine
+  needs:
+    - build-image
+  script:
+    - npm ci
+    - npm test
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# =============================================================================
+# STAGE: review
+# =============================================================================
+
+# ─── Deploy Review App ────────────────────────────────────────────────────────
+review-deploy:
+  stage: review
+  image: bitnami/kubectl:latest
+  needs:
+    - job: build-image
+    - job: test
+  rules:
+    # Only create review apps for MR pipelines
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  script:
+    # Set the review app namespace and URL
+    - export REVIEW_APP_NAME="review-${CI_COMMIT_REF_SLUG}"
+    - export REVIEW_URL="https://${CI_COMMIT_REF_SLUG}.${REVIEW_DOMAIN}"
+    - echo "Deploying review app to: $REVIEW_URL"
+    # Create/update the Kubernetes deployment for this MR
+    # Using envsubst to template the manifest with dynamic values
+    - |
+      cat <<EOF | kubectl apply -f -
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: ${REVIEW_APP_NAME}
+        namespace: reviews
+        labels:
+          app: review-app
+          mr: "${CI_MERGE_REQUEST_IID}"
+          branch: "${CI_COMMIT_REF_SLUG}"
+      spec:
+        replicas: 1
+        selector:
+          matchLabels:
+            app: review-app
+            mr: "${CI_MERGE_REQUEST_IID}"
+        template:
+          metadata:
+            labels:
+              app: review-app
+              mr: "${CI_MERGE_REQUEST_IID}"
+          spec:
+            containers:
+            - name: app
+              image: ${APP_IMAGE}
+              ports:
+              - containerPort: 3000
+              env:
+              - name: NODE_ENV
+                value: review
+              - name: APP_URL
+                value: ${REVIEW_URL}
+      ---
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: ${REVIEW_APP_NAME}
+        namespace: reviews
+      spec:
+        selector:
+          app: review-app
+          mr: "${CI_MERGE_REQUEST_IID}"
+        ports:
+        - port: 80
+          targetPort: 3000
+      ---
+      apiVersion: networking.k8s.io/v1
+      kind: Ingress
+      metadata:
+        name: ${REVIEW_APP_NAME}
+        namespace: reviews
+        annotations:
+          nginx.ingress.kubernetes.io/rewrite-target: /
+      spec:
+        ingressClassName: nginx
+        rules:
+        - host: ${CI_COMMIT_REF_SLUG}.${REVIEW_DOMAIN}
+          http:
+            paths:
+            - path: /
+              pathType: Prefix
+              backend:
+                service:
+                  name: ${REVIEW_APP_NAME}
+                  port:
+                    number: 80
+      EOF
+    # Wait for the deployment to roll out
+    - kubectl rollout status deployment/${REVIEW_APP_NAME} --namespace reviews --timeout=3m
+    - echo "Review app deployed at: $REVIEW_URL"
+  environment:
+    # Dynamic environment name — one environment per MR branch
+    # CI_COMMIT_REF_SLUG is URL-safe (lowercased, hyphens)
+    name: review/$CI_COMMIT_REF_SLUG
+    # Dynamic URL shown as the "View App" button in the MR
+    url: https://$CI_COMMIT_REF_SLUG.$REVIEW_DOMAIN
+    # on_stop: references the job that will clean up this environment
+    # This job is triggered when the environment is stopped (MR merged/closed)
+    on_stop: review-stop
+    # auto_stop_in: automatically stop the review app after 7 days of inactivity
+    auto_stop_in: 7 days
+
+# ─── Stop / Cleanup Review App ────────────────────────────────────────────────
+review-stop:
+  stage: review
+  image: bitnami/kubectl:latest
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      # when: manual means this job appears in the pipeline UI but doesn't run
+      # automatically. It runs when:
+      #   (a) A user clicks "Stop" on the environment page
+      #   (b) The MR is merged/closed (GitLab triggers it automatically)
+      when: manual
+  script:
+    - export REVIEW_APP_NAME="review-${CI_COMMIT_REF_SLUG}"
+    - echo "Removing review app: $REVIEW_APP_NAME"
+    - kubectl delete deployment/${REVIEW_APP_NAME}  --namespace reviews --ignore-not-found
+    - kubectl delete service/${REVIEW_APP_NAME}     --namespace reviews --ignore-not-found
+    - kubectl delete ingress/${REVIEW_APP_NAME}     --namespace reviews --ignore-not-found
+    - echo "Review app cleaned up."
+  environment:
+    name: review/$CI_COMMIT_REF_SLUG
+    # action: stop marks this as the cleanup job for this environment
+    action: stop
+  # allow_failure: true because the resources may have already been deleted
+  allow_failure: true
+
+# =============================================================================
+# STAGE: staging (main branch only)
+# =============================================================================
+
+deploy-staging:
+  stage: staging
+  image: bitnami/kubectl:latest
+  needs:
+    - job: build-image
+    - job: test
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script:
+    - kubectl set image deployment/app app=$APP_IMAGE --namespace staging
+    - kubectl rollout status deployment/app --namespace staging --timeout=5m
+  environment:
+    name: staging
+    url: https://staging.example.com
+
+# =============================================================================
+# STAGE: production (manual, main branch only)
+# =============================================================================
+
+deploy-production:
+  stage: production
+  image: bitnami/kubectl:latest
+  needs:
+    - job: deploy-staging
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+  script:
+    - kubectl set image deployment/app app=$APP_IMAGE --namespace production
+    - kubectl rollout status deployment/app --namespace production --timeout=10m
+  environment:
+    name: production
+    url: https://example.com

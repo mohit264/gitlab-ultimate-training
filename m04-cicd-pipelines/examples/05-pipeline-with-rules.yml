@@ -1,0 +1,277 @@
+# =============================================================================
+# M04 Example 05: Pipeline with rules:
+# =============================================================================
+# The rules: keyword is the modern, recommended replacement for only:/except:.
+# Rules are evaluated TOP TO BOTTOM. The FIRST matching rule determines the
+# job's behavior. If NO rule matches, the job is never added to the pipeline.
+#
+# Key rule components:
+#   if:       CI variable expression (uses == != =~ !~ && || !)
+#   changes:  File glob patterns — job runs only if matching files changed
+#   exists:   File glob patterns — job runs only if matching files exist
+#   when:     on_success (default), always, never, manual, delayed
+#   allow_failure: whether job failure blocks the pipeline
+#   variables: override variables when this rule matches
+#
+# Available pipeline source values ($CI_PIPELINE_SOURCE):
+#   push                   - git push
+#   merge_request_event    - MR pipeline
+#   schedule               - scheduled pipeline
+#   web                    - manually triggered from UI
+#   api                    - triggered via API
+#   parent_pipeline        - triggered by parent pipeline
+#   pipeline               - triggered by trigger: keyword
+#   external               - triggered by external CI system
+# =============================================================================
+
+stages:
+  - validate
+  - test
+  - security
+  - deploy
+  - cleanup
+
+variables:
+  DEPLOY_STAGING_BRANCH: main
+  DEPLOY_PROD_BRANCH: main
+
+# ─── Workflow Rules ───────────────────────────────────────────────────────────
+# workflow: rules control whether the PIPELINE itself is created at all.
+# This prevents duplicate pipelines (e.g., both a push pipeline AND an MR
+# pipeline running for the same commit).
+workflow:
+  rules:
+    # Create a pipeline for merge requests
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    # Create a pipeline for pushes to main or release branches
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH =~ /^release\/.*/
+    # Create a pipeline for tags (releases)
+    - if: $CI_COMMIT_TAG
+    # Create a pipeline for scheduled runs
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+    # Do NOT create a pipeline for pushes to feature branches
+    # (use MR pipelines instead — this prevents double pipelines)
+
+# =============================================================================
+# STAGE: validate
+# =============================================================================
+
+# This job runs on EVERY pipeline (MRs, main branch, schedules, tags).
+validate-yaml:
+  stage: validate
+  image: python:3.12-slim
+  rules:
+    # Rule 1: Always run — no conditions, just a when: always
+    - when: always
+  script:
+    - pip install --quiet pyyaml yamllint
+    - yamllint -d relaxed .
+
+# This job runs ONLY when Python files change AND it's an MR pipeline.
+# On scheduled pipelines, changes: always evaluates true (no diff context).
+lint-python:
+  stage: validate
+  image: python:3.12-slim
+  rules:
+    # Rule 1: MR pipeline AND Python files changed → run
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - "**/*.py"
+        - requirements*.txt
+    # Rule 2: Scheduled pipeline → always run (no diff context)
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+    # Rule 3: Main branch push → always run
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    # Implicit: if none of the above match, the job is not added to the pipeline
+  script:
+    - pip install --quiet ruff
+    - ruff check . --output-format=text
+
+# =============================================================================
+# STAGE: test
+# =============================================================================
+
+unit-tests:
+  stage: test
+  image: python:3.12-slim
+  rules:
+    # Run on all MRs
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    # Run on main branch
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    # Run on release branches
+    - if: $CI_COMMIT_BRANCH =~ /^release\/.*/
+    # Run on scheduled (nightly) pipelines
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+  script:
+    - pip install pytest
+    - pytest tests/unit/
+
+integration-tests:
+  stage: test
+  image: python:3.12-slim
+  rules:
+    # Only run integration tests on main branch and release branches, not on every MR
+    # (integration tests are slow and resource-intensive)
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH =~ /^release\/.*/
+    # Also run on schedules (nightly full test suite)
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+    # Manual trigger available on MRs (developers can opt in)
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: manual
+      allow_failure: true  # Manual job failure doesn't block the MR
+  script:
+    - pytest tests/integration/
+
+performance-tests:
+  stage: test
+  image: grafana/k6:latest
+  rules:
+    # Performance tests only run on schedule (weekly) or manually
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+      variables:
+        # Use different thresholds for scheduled vs manual runs
+        K6_THRESHOLD_P95: "500ms"
+    - when: manual
+      allow_failure: true
+      variables:
+        K6_THRESHOLD_P95: "1000ms"
+  script:
+    - k6 run --env P95_THRESHOLD=$K6_THRESHOLD_P95 tests/performance/load-test.js
+
+# =============================================================================
+# STAGE: security
+# =============================================================================
+
+secret-detection:
+  stage: security
+  image: python:3.12-slim
+  rules:
+    # Always run secret detection — it's fast and critical
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+  script:
+    - pip install detect-secrets
+    - detect-secrets scan --baseline .secrets.baseline
+  allow_failure: false  # Secret detection is not optional
+
+dependency-audit:
+  stage: security
+  image: python:3.12-slim
+  rules:
+    # Run on MRs only when requirements files change
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - requirements*.txt
+        - pyproject.toml
+        - setup.cfg
+    # Always run on main branch
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    # Always run on schedule
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+  script:
+    - pip install safety
+    - safety check -r requirements.txt
+
+# =============================================================================
+# STAGE: deploy
+# =============================================================================
+
+deploy-review:
+  stage: deploy
+  image: alpine:3.19
+  rules:
+    # Review apps: only for MR pipelines targeting main
+    - if: >
+        $CI_PIPELINE_SOURCE == "merge_request_event" &&
+        $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "main"
+  script:
+    - echo "Deploying review app for MR !$CI_MERGE_REQUEST_IID"
+    - echo "URL will be: https://mr-$CI_MERGE_REQUEST_IID.review.example.com"
+  environment:
+    name: review/$CI_MERGE_REQUEST_IID
+    url: https://mr-$CI_MERGE_REQUEST_IID.review.example.com
+    on_stop: stop-review-app
+
+stop-review-app:
+  stage: cleanup
+  image: alpine:3.19
+  rules:
+    - if: >
+        $CI_PIPELINE_SOURCE == "merge_request_event" &&
+        $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "main"
+      when: manual
+  script:
+    - echo "Removing review app for MR !$CI_MERGE_REQUEST_IID"
+  environment:
+    name: review/$CI_MERGE_REQUEST_IID
+    action: stop
+
+deploy-staging:
+  stage: deploy
+  image: alpine:3.19
+  rules:
+    # Auto-deploy to staging on push to main
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: on_success
+    # Also allow manual trigger from release branches
+    - if: $CI_COMMIT_BRANCH =~ /^release\/.*/
+      when: manual
+      allow_failure: false
+  script:
+    - echo "Deploying to staging..."
+  environment:
+    name: staging
+    url: https://staging.example.com
+
+deploy-production:
+  stage: deploy
+  image: alpine:3.19
+  rules:
+    # Production deploy: manual, only on main or release branches
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+      allow_failure: false
+    - if: $CI_COMMIT_BRANCH =~ /^release\/.*/
+      when: manual
+      allow_failure: false
+    # Tags trigger an automatic production deploy (release workflow)
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/
+      when: on_success
+  script:
+    - echo "Deploying $CI_COMMIT_REF_NAME to production..."
+  environment:
+    name: production
+    url: https://example.com
+
+# =============================================================================
+# Advanced: job that varies its variables based on which rule matched
+# =============================================================================
+
+database-migration:
+  stage: deploy
+  image: python:3.12-slim
+  rules:
+    # On main branch: run automatically, use production DB
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      variables:
+        DB_ENV: production
+        DRY_RUN: "false"
+    # On MRs: run in dry-run mode against a test DB
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - "migrations/**/*"
+      variables:
+        DB_ENV: test
+        DRY_RUN: "true"
+    # On schedules: run in verification mode
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+      variables:
+        DB_ENV: staging
+        DRY_RUN: "true"
+  script:
+    - echo "Running migration in $DB_ENV environment (dry_run=$DRY_RUN)"
+    - python manage.py migrate --database=$DB_ENV --dry-run=$DRY_RUN

@@ -1,0 +1,227 @@
+# =============================================================================
+# M05 Example 01: Full DevSecOps Security Pipeline
+# =============================================================================
+# This pipeline includes ALL GitLab Ultimate security scanners:
+#   1. SAST (Static Application Security Testing)
+#   2. Dependency Scanning (SCA)
+#   3. DAST (Dynamic Application Security Testing)
+#   4. Container Scanning
+#   5. Secret Detection
+#   6. License Scanning
+#   7. SBOM Generation (via Dependency Scanning template)
+#
+# Assumed application: Python/Flask web API
+# Deployment target: Kubernetes (staging environment for DAST)
+#
+# HOW TEMPLATES WORK:
+# When you include a GitLab security template, GitLab injects scanner jobs
+# into your pipeline. These jobs are maintained by GitLab and updated with
+# each GitLab release. You can override scanner behaviour with variables.
+#
+# Templates are stored at: https://gitlab.com/gitlab-org/gitlab/-/tree/master/lib/gitlab/ci/templates
+# =============================================================================
+
+stages:
+  - build
+  - test
+  - security       # SAST, Dependency Scanning, Secret Detection, License run here
+  - deploy-review  # Deploy review app for DAST to probe
+  - dast           # Dynamic scanning against the review app
+  - deploy         # Production deployment (after all security gates pass)
+
+# ─── Include GitLab Managed Security Templates ───────────────────────────────
+# These templates inject scanner jobs into the appropriate stages.
+# GitLab keeps these templates updated with new scanner rules and CVE databases.
+include:
+  # SAST: Static code analysis (50+ language support)
+  # Injects jobs: semgrep-sast, bandit-sast, eslint-sast, etc. (language-dependent)
+  - template: Security/SAST.gitlab-ci.yml
+
+  # Dependency Scanning: Third-party library CVE detection
+  # Also generates an SBOM (CycloneDX format) as an artifact
+  # Injects jobs: gemnasium-dependency_scanning, gemnasium-python-dependency_scanning, etc.
+  - template: Security/Dependency-Scanning.gitlab-ci.yml
+
+  # Container Scanning: Docker image OS layer scanning
+  # Injects job: container_scanning
+  - template: Security/Container-Scanning.gitlab-ci.yml
+
+  # Secret Detection: Committed secrets detection (historical + current)
+  # Injects job: secret_detection
+  - template: Jobs/Secret-Detection.gitlab-ci.yml
+
+  # License Scanning: Open-source license compliance
+  # Injects job: license_scanning
+  - template: Security/License-Scanning.gitlab-ci.yml
+
+  # DAST: Dynamic Application Security Testing
+  # Injects job: dast (configured via DAST_WEBSITE variable)
+  - template: DAST.gitlab-ci.yml
+
+# ─── Global Variables ────────────────────────────────────────────────────────
+variables:
+  # ─ SAST Configuration ─────────────────────────────────────────────────────
+  # SAST_EXCLUDED_PATHS: Skip test directories and build artifacts
+  SAST_EXCLUDED_PATHS: "tests/, spec/, node_modules/, .venv/"
+
+  # SAST severity threshold: only fail on Critical/High (not info/unknown)
+  # Note: This affects the MR widget display, not the policy-based blocking
+  SAST_EXCLUDED_ANALYZERS: ""  # Leave empty to run all applicable analyzers
+
+  # ─ Dependency Scanning Configuration ──────────────────────────────────────
+  # DS_DEFAULT_ANALYZERS: which analyzers to run (leave empty for auto-detect)
+  DS_DEFAULT_ANALYZERS: ""
+
+  # ─ Container Scanning Configuration ──────────────────────────────────────
+  # CS_IMAGE: the Docker image to scan (defaults to $CI_APPLICATION_REPOSITORY:$CI_APPLICATION_TAG)
+  # Set this if scanning an image from another registry
+  CS_IMAGE: $CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA
+
+  # CS_SEVERITY_THRESHOLD: don't report vulnerabilities below this severity
+  CS_SEVERITY_THRESHOLD: "medium"
+
+  # ─ DAST Configuration ─────────────────────────────────────────────────────
+  # DAST_WEBSITE: the URL to scan. Set to the review app URL.
+  DAST_WEBSITE: https://$CI_COMMIT_REF_SLUG.review.example.com
+
+  # DAST_FULL_SCAN_ENABLED: Full scan probes more aggressively (slower, more thorough)
+  # Set to "false" for MR pipelines (speed), "true" for scheduled full scans
+  DAST_FULL_SCAN_ENABLED: "false"
+
+  # DAST_AUTH_URL: login URL if the app requires authentication before scanning
+  # DAST_USERNAME: login username (set in GitLab CI Variables as masked)
+  # DAST_PASSWORD: login password (set in GitLab CI Variables as masked)
+
+  # ─ License Compliance Configuration ──────────────────────────────────────
+  # LicenseFinder settings
+  LF_DEFAULT_BRANCH: $CI_DEFAULT_BRANCH
+
+# ─── Application Build ───────────────────────────────────────────────────────
+build-app:
+  stage: build
+  image: python:3.12-slim
+  script:
+    - pip install -r requirements.txt
+    - python -m compileall app/
+  artifacts:
+    expire_in: 1 hour
+    paths:
+      - app/
+      - requirements.txt  # Needed by Dependency Scanning
+
+build-docker:
+  stage: build
+  image: docker:24-dind
+  services:
+    - docker:24-dind
+  variables:
+    DOCKER_BUILDKIT: "1"
+  script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+    - docker build -t $CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA .
+    - docker push $CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# ─── Unit Tests ──────────────────────────────────────────────────────────────
+unit-tests:
+  stage: test
+  image: python:3.12-slim
+  script:
+    - pip install pytest pytest-cov
+    - pytest tests/unit/ --junitxml=reports/junit.xml --cov=app --cov-report=xml
+  artifacts:
+    when: always
+    reports:
+      junit: reports/junit.xml
+
+# ─── Security Stage ──────────────────────────────────────────────────────────
+# The security scanner jobs injected by the templates above run in the
+# 'test' stage by default. We override to use our dedicated 'security' stage
+# by setting the STAGE variable or using overrides.
+
+# Override: move security jobs to the 'security' stage
+# (Templates default to 'test'; this is project-level override)
+.security-stage-override:
+  stage: security
+
+# You can extend individual scanner jobs if needed:
+# bandit-sast:
+#   extends: .security-stage-override
+#   variables:
+#     SAST_BANDIT_EXCLUDED_PATHS: tests/
+
+# ─── Deploy Review App (required for DAST) ────────────────────────────────────
+# DAST needs a running application to probe. We deploy a review app here.
+# The DAST job (injected by the template) will probe this URL.
+deploy-review-for-dast:
+  stage: deploy-review
+  image: bitnami/kubectl:latest
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script:
+    - echo "Deploying review app for DAST at: $DAST_WEBSITE"
+    - kubectl set image deployment/app-review app=$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA
+      --namespace dast-review
+    - kubectl rollout status deployment/app-review --namespace dast-review --timeout=3m
+  environment:
+    name: dast-review/$CI_COMMIT_REF_SLUG
+    url: https://$CI_COMMIT_REF_SLUG.review.example.com
+    on_stop: teardown-review-for-dast
+
+teardown-review-for-dast:
+  stage: deploy-review
+  image: bitnami/kubectl:latest
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: manual
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+  script:
+    - kubectl delete deployment/app-review --namespace dast-review --ignore-not-found
+  environment:
+    name: dast-review/$CI_COMMIT_REF_SLUG
+    action: stop
+  allow_failure: true
+
+# ─── DAST Stage ──────────────────────────────────────────────────────────────
+# The 'dast' job is injected by the DAST.gitlab-ci.yml template.
+# It runs in the 'dast' stage automatically.
+# We can configure it via variables:
+
+# Override the DAST job to ensure it runs after our review app is ready
+# and configure additional settings:
+dast:
+  needs:
+    - job: deploy-review-for-dast
+  variables:
+    DAST_WEBSITE: https://$CI_COMMIT_REF_SLUG.review.example.com
+    DAST_FULL_SCAN_ENABLED: "false"
+    DAST_REQUEST_HEADERS: "X-GitLab-Pipeline: $CI_PIPELINE_ID"
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# ─── Production Deploy ────────────────────────────────────────────────────────
+deploy-production:
+  stage: deploy
+  image: bitnami/kubectl:latest
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+  script:
+    - echo "Deploying $CI_COMMIT_SHORT_SHA to production"
+    - kubectl set image deployment/app app=$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA
+      --namespace production
+    - kubectl rollout status deployment/app --namespace production --timeout=10m
+  environment:
+    name: production
+    url: https://myapp.example.com
+  # This manual deploy requires that all security scans have passed.
+  # For automated enforcement, use an MR Approval Policy (see 03-mr-approval-policy.yml)
+  needs:
+    - job: unit-tests
+    - job: dast
+    - job: build-docker

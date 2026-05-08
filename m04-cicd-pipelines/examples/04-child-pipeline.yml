@@ -1,0 +1,260 @@
+# =============================================================================
+# M04 Example 04: Child Pipeline — Frontend (React SPA)
+# =============================================================================
+# This is the CHILD pipeline for the frontend/ directory.
+# It is triggered by the parent pipeline (03-parent-pipeline.yml) when
+# changes are detected in frontend/ or shared/.
+#
+# File location: frontend/.gitlab-ci.yml
+#
+# Key points about child pipelines:
+#   1. The child pipeline runs in the context of the SAME repository and commit
+#      as the parent. There is no separate checkout.
+#   2. Variables passed via trigger: variables: are available as CI variables.
+#   3. Artifacts defined in the child are scoped to the child pipeline.
+#      The parent can reference them via needs: pipeline: if needed.
+#   4. The child pipeline's status is reflected in the parent if
+#      strategy: depend is set on the trigger job.
+#   5. The child pipeline has its own pipeline ID ($CI_PIPELINE_ID) which
+#      differs from the parent's ID (available as $PARENT_PIPELINE_ID here).
+# =============================================================================
+
+stages:
+  - install
+  - validate
+  - test
+  - build
+  - package
+  - deploy
+
+variables:
+  NODE_VERSION: "20"
+  # This variable was passed from the parent pipeline via trigger: variables:
+  # PARENT_PIPELINE_ID is available here automatically
+  CI_APP_NAME: "myapp-frontend"
+  DOCKER_IMAGE: $CI_REGISTRY_IMAGE/frontend
+
+# ─── Cache ───────────────────────────────────────────────────────────────────
+.node_cache: &node_cache
+  cache:
+    key:
+      files:
+        - frontend/package-lock.json
+    paths:
+      - frontend/node_modules/
+
+# =============================================================================
+# STAGE: install
+# =============================================================================
+
+install-deps:
+  stage: install
+  image: node:${NODE_VERSION}-alpine
+  <<: *node_cache
+  # Run from the frontend directory since this is a monorepo child
+  before_script:
+    - cd frontend/
+  script:
+    - node --version
+    - npm --version
+    - npm ci --prefer-offline
+    # Audit for known vulnerabilities (informational — see security pipeline for blocking)
+    - npm audit --audit-level=high || true
+  artifacts:
+    expire_in: 1 hour
+    paths:
+      # Pass node_modules to downstream jobs to avoid reinstalling
+      - frontend/node_modules/
+
+# =============================================================================
+# STAGE: validate
+# =============================================================================
+
+lint:
+  stage: validate
+  image: node:${NODE_VERSION}-alpine
+  needs:
+    - job: install-deps
+      artifacts: true
+  before_script:
+    - cd frontend/
+  script:
+    - npm run lint -- --format gitlab
+    - npm run typecheck
+  artifacts:
+    when: always
+    expire_in: 1 week
+    reports:
+      codequality: frontend/reports/eslint-codequality.json
+
+format-check:
+  stage: validate
+  image: node:${NODE_VERSION}-alpine
+  needs:
+    - job: install-deps
+      artifacts: true
+  before_script:
+    - cd frontend/
+  script:
+    - npm run format:check
+  allow_failure: true
+
+# =============================================================================
+# STAGE: test
+# =============================================================================
+
+unit-tests:
+  stage: test
+  image: node:${NODE_VERSION}-alpine
+  needs:
+    - job: install-deps
+      artifacts: true
+  before_script:
+    - cd frontend/
+  script:
+    - npm run test:unit -- --coverage --reporter=junit --outputFile=../reports/jest-junit.xml
+  coverage: '/All files\s+\|\s+[\d.]+\s+\|\s+[\d.]+\s+\|\s+[\d.]+\s+\|\s+([\d.]+)/'
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - reports/coverage/
+    reports:
+      junit: reports/jest-junit.xml
+      coverage_report:
+        coverage_format: cobertura
+        path: reports/coverage/cobertura-coverage.xml
+
+e2e-tests:
+  stage: test
+  image: mcr.microsoft.com/playwright:v1.43.0-jammy
+  needs:
+    - job: install-deps
+      artifacts: true
+  before_script:
+    - cd frontend/
+  script:
+    - npm run test:e2e -- --reporter=junit
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - frontend/playwright-report/
+    reports:
+      junit: frontend/playwright-report/junit.xml
+  # E2E tests are slower and more flaky — allow retries
+  retry:
+    max: 2
+    when:
+      - runner_system_failure
+      - script_failure
+
+# =============================================================================
+# STAGE: build
+# =============================================================================
+
+build-production:
+  stage: build
+  image: node:${NODE_VERSION}-alpine
+  needs:
+    - job: unit-tests
+    - job: install-deps
+      artifacts: true
+  before_script:
+    - cd frontend/
+  script:
+    # NODE_ENV is passed from parent as a trigger variable
+    - echo "Building with NODE_ENV=$NODE_ENV"
+    - npm run build
+    - du -sh dist/  # Show bundle size
+  artifacts:
+    expire_in: 1 week
+    paths:
+      - frontend/dist/
+
+# =============================================================================
+# STAGE: package
+# =============================================================================
+
+build-docker:
+  stage: package
+  image: docker:24-dind
+  services:
+    - docker:24-dind
+  needs:
+    - job: build-production
+      artifacts: true
+  variables:
+    DOCKER_BUILDKIT: "1"
+    GIT_STRATEGY: none  # Don't clone the repo — we have the artifacts we need
+  script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+    - |
+      docker build \
+        --file frontend/Dockerfile \
+        --tag $DOCKER_IMAGE:$CI_COMMIT_SHORT_SHA \
+        --tag $DOCKER_IMAGE:latest \
+        --build-arg BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
+        --build-arg GIT_SHA=$CI_COMMIT_SHA \
+        --label "org.opencontainers.image.source=$CI_PROJECT_URL" \
+        --label "org.opencontainers.image.revision=$CI_COMMIT_SHA" \
+        frontend/
+    - docker push $DOCKER_IMAGE:$CI_COMMIT_SHORT_SHA
+    - docker push $DOCKER_IMAGE:latest
+    - echo "FRONTEND_IMAGE=$DOCKER_IMAGE:$CI_COMMIT_SHORT_SHA" > image-tag.env
+  artifacts:
+    expire_in: 1 day
+    reports:
+      dotenv: image-tag.env
+
+# =============================================================================
+# STAGE: deploy
+# =============================================================================
+
+deploy-review:
+  stage: deploy
+  image: bitnami/kubectl:latest
+  needs:
+    - job: build-docker
+      artifacts: true
+  rules:
+    # Only create review apps for merge request pipelines
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  script:
+    - echo "Deploying review app for MR !$CI_MERGE_REQUEST_IID"
+    - kubectl set image deployment/frontend-review frontend=$FRONTEND_IMAGE
+      --namespace review
+      --record
+  environment:
+    # Dynamic environment name — one per MR
+    name: review/mr-$CI_MERGE_REQUEST_IID
+    url: https://mr-$CI_MERGE_REQUEST_IID.review.example.com
+    on_stop: stop-review
+
+stop-review:
+  stage: deploy
+  image: bitnami/kubectl:latest
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: manual
+  script:
+    - kubectl delete deployment/frontend-review --namespace review --ignore-not-found
+  environment:
+    name: review/mr-$CI_MERGE_REQUEST_IID
+    action: stop
+
+deploy-staging:
+  stage: deploy
+  image: bitnami/kubectl:latest
+  needs:
+    - job: build-docker
+      artifacts: true
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script:
+    - echo "Deploying $FRONTEND_IMAGE to staging"
+    - kubectl set image deployment/frontend frontend=$FRONTEND_IMAGE --namespace staging
+    - kubectl rollout status deployment/frontend --namespace staging --timeout=3m
+  environment:
+    name: staging
+    url: https://staging.example.com

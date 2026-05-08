@@ -1,0 +1,273 @@
+# =============================================================================
+# Lab 3 Solution: Compliance Pipeline
+# =============================================================================
+# This file is the COMPLIANCE PIPELINE for the SOC2-Production framework.
+# It lives in a dedicated project (compliance-pipeline-config) and is
+# referenced by the Compliance Framework configuration at the group level.
+#
+# IMPORTANT: This is NOT a regular project .gitlab-ci.yml.
+# It is executed as a COMPLIANCE PIPELINE — a mandatory pipeline that runs
+# alongside the project's own .gitlab-ci.yml, and CANNOT be overridden or
+# removed by project maintainers.
+#
+# SETUP:
+#   1. Create project: <yourgroup>/compliance-pipeline-config
+#   2. Place this file at: compliance/.gitlab-ci.yml
+#   3. In the Compliance Framework settings, set the pipeline configuration to:
+#      "compliance/.gitlab-ci.yml@<yourgroup>/compliance-pipeline-config"
+#
+# CRITICAL DIFFERENCE vs project security scans:
+#   Project .gitlab-ci.yml: Maintainer can remove/modify scan jobs.
+#   This pipeline: Maintainer has no write access to this project.
+#                  GitLab runs it regardless of project pipeline content.
+#
+# CONTROLS SATISFIED:
+#   SOC 2 CC6.8  — Protection of managed assets from malicious software
+#   SOC 2 CC7.1  — Detection and monitoring of security events
+#   SOC 2 CC6.1  — Logical and physical access controls
+# =============================================================================
+
+stages:
+  - compliance-validate   # Pre-check compliance prerequisites
+  - compliance-scan       # Mandatory security scans
+  - compliance-report     # Evidence generation and notification
+
+# =============================================================================
+# Security Templates
+# =============================================================================
+# These templates inject mandatory security scan jobs.
+# Even if the project's .gitlab-ci.yml has NO security scans, these will run.
+
+include:
+  # Required by CC6.8 — detect vulnerabilities in application code
+  - template: Security/SAST.gitlab-ci.yml
+
+  # Required by CC6.1 — detect accidentally committed access credentials
+  - template: Jobs/Secret-Detection.gitlab-ci.yml
+
+  # Required for legal risk management and supply chain security
+  - template: Security/License-Scanning.gitlab-ci.yml
+
+# =============================================================================
+# Variables
+# =============================================================================
+variables:
+  # Compliance framework identifier (used in reports and notifications)
+  COMPLIANCE_FRAMEWORK_NAME: "SOC2-Production"
+  COMPLIANCE_EVIDENCE_EXPIRY: "1 year"
+
+  # SAST: exclude test code from mandatory scans
+  SAST_EXCLUDED_PATHS: "tests/, spec/, test/, *.test.py, *.spec.js"
+
+  # Secret Detection: scan the full history, not just the current commit
+  SECRET_DETECTION_HISTORIC_SCAN: "true"
+
+# =============================================================================
+# STAGE: compliance-validate
+# Pre-flight checks to verify the project meets minimum baseline requirements.
+# Failures here generate a WARNING but do not block the compliance pipeline.
+# The compliance team is notified.
+# =============================================================================
+
+verify-branch-protection:
+  stage: compliance-validate
+  image: python:3.12-slim
+  before_script:
+    - pip install --quiet requests
+  script:
+    - |
+      python3 << 'SCRIPT'
+      import os, sys, json
+      import requests
+
+      api_url = os.environ.get('CI_API_V4_URL', 'https://gitlab.com/api/v4')
+      project_id = os.environ['CI_PROJECT_ID']
+      # Note: COMPLIANCE_CHECK_TOKEN is a read-only token set at the group level
+      # via Settings > CI/CD > Variables (group-level, protected, masked)
+      token = os.environ.get('COMPLIANCE_CHECK_TOKEN', '')
+
+      if not token:
+          print("WARNING: COMPLIANCE_CHECK_TOKEN not set. Skipping API check.")
+          sys.exit(0)
+
+      headers = {"PRIVATE-TOKEN": token}
+
+      # Check main branch protection
+      resp = requests.get(
+          f"{api_url}/projects/{project_id}/protected_branches/main",
+          headers=headers, timeout=10
+      )
+
+      if resp.status_code == 404:
+          print("COMPLIANCE VIOLATION: 'main' branch is NOT protected!")
+          print("SOC2 CC6.6 requires protected branches for all production repositories.")
+          sys.exit(1)
+      elif resp.status_code == 200:
+          branch = resp.json()
+          push_levels = branch.get('push_access_levels', [])
+          if all(l.get('access_level', 99) > 0 for l in push_levels):
+              print("WARNING: 'main' branch may allow direct pushes.")
+              print("Recommended: set push access level to 'no one'.")
+              # Don't fail — just warn. Notify compliance team via next job.
+          else:
+              print("OK: 'main' branch is protected with no direct push access.")
+      else:
+          print(f"Unable to check branch protection (status: {resp.status_code})")
+      SCRIPT
+  allow_failure: true  # Non-blocking warning
+  rules:
+    - when: always
+
+verify-codeowners-present:
+  stage: compliance-validate
+  image: alpine:3.19
+  script:
+    - |
+      # Check for CODEOWNERS in standard locations
+      found=false
+      for location in "CODEOWNERS" "docs/CODEOWNERS" ".gitlab/CODEOWNERS"; do
+        if [ -f "$location" ]; then
+          echo "OK: CODEOWNERS found at: $location"
+          found=true
+          break
+        fi
+      done
+
+      if [ "$found" = "false" ]; then
+        echo "COMPLIANCE WARNING: No CODEOWNERS file found."
+        echo "SOC2 CC6.2 requires documented ownership of critical code assets."
+        echo "Create a CODEOWNERS file in the repository root."
+        exit 1
+      fi
+  allow_failure: true
+  rules:
+    - when: always
+
+# =============================================================================
+# STAGE: compliance-scan
+# Mandatory security scans. These jobs are injected by the template includes
+# above. Configuration overrides below ensure they run with appropriate settings.
+# =============================================================================
+
+# Override: ensure SAST runs on ALL pipelines, not just MRs
+# The template may restrict to MRs only by default — we override to always run.
+semgrep-sast:
+  stage: compliance-scan
+  rules:
+    - when: always  # Run on every pipeline, not just MRs
+
+bandit-sast:
+  stage: compliance-scan
+  rules:
+    - when: always
+  variables:
+    SAST_EXCLUDED_PATHS: "tests/"
+
+# Override: ensure Secret Detection scans history
+secret_detection:
+  stage: compliance-scan
+  rules:
+    - when: always
+  variables:
+    SECRET_DETECTION_HISTORIC_SCAN: "true"
+
+# Override: ensure License Scanning always runs
+license_scanning:
+  stage: compliance-scan
+  rules:
+    - when: always
+
+# =============================================================================
+# STAGE: compliance-report
+# Generates evidence artifacts and notifies the compliance team.
+# =============================================================================
+
+generate-compliance-evidence:
+  stage: compliance-report
+  image: python:3.12-slim
+  script:
+    - pip install --quiet requests
+    - |
+      python3 << 'SCRIPT'
+      import json, os
+      from datetime import datetime, timezone
+
+      # Collect all available CI metadata for the evidence record
+      evidence = {
+          "compliance_framework": os.environ.get("COMPLIANCE_FRAMEWORK_NAME"),
+          "evidence_type": "mandatory_security_scan",
+          "gitlab_instance": os.environ.get("CI_SERVER_URL"),
+          "project": os.environ.get("CI_PROJECT_PATH"),
+          "project_id": os.environ.get("CI_PROJECT_ID"),
+          "pipeline_id": os.environ.get("CI_PIPELINE_ID"),
+          "pipeline_url": os.environ.get("CI_PIPELINE_URL"),
+          "commit_sha": os.environ.get("CI_COMMIT_SHA"),
+          "ref_name": os.environ.get("CI_COMMIT_REF_NAME"),
+          "pipeline_source": os.environ.get("CI_PIPELINE_SOURCE"),
+          "runner_id": os.environ.get("CI_RUNNER_ID"),
+          "runner_description": os.environ.get("CI_RUNNER_DESCRIPTION"),
+          "gitlab_version": os.environ.get("CI_SERVER_VERSION"),
+          "scan_timestamp_utc": datetime.now(timezone.utc).isoformat(),
+          "mandatory_scans_executed": [
+              "sast (semgrep, bandit)",
+              "secret_detection",
+              "license_scanning"
+          ],
+          "soc2_controls": ["CC6.8", "CC7.1", "CC6.1"],
+          "note": "This record was generated by an automated compliance pipeline. "
+                  "Project maintainers cannot modify this pipeline."
+      }
+
+      # Write the evidence record
+      with open("compliance-evidence.json", "w") as f:
+          json.dump(evidence, f, indent=2)
+
+      print("Compliance evidence record created:")
+      print(json.dumps(evidence, indent=2))
+      SCRIPT
+  artifacts:
+    # Retain evidence for 1 year (SOC 2 evidence retention requirement)
+    expire_in: 1 year
+    name: "compliance-evidence-$CI_COMMIT_SHORT_SHA"
+    paths:
+      - compliance-evidence.json
+    # Note: SAST/Secret Detection reports are produced by the scanner jobs
+    # They are stored as pipeline artifacts automatically
+  rules:
+    - when: always  # Always generate evidence, regardless of scan results
+
+notify-compliance-team:
+  stage: compliance-report
+  image: alpine:3.19
+  script:
+    - apk add --no-cache curl jq
+    - |
+      # Determine overall status (success if no critical findings, else review-needed)
+      STATUS="completed"
+
+      # Send notification to compliance team Slack channel
+      # COMPLIANCE_SLACK_WEBHOOK is a masked group-level CI variable
+      if [ -n "$COMPLIANCE_SLACK_WEBHOOK" ]; then
+        curl --silent --fail \
+          --header "Content-Type: application/json" \
+          --data "{
+            \"text\": \":shield: Compliance scan completed\",
+            \"attachments\": [{
+              \"color\": \"good\",
+              \"fields\": [
+                {\"title\": \"Framework\",   \"value\": \"$COMPLIANCE_FRAMEWORK_NAME\", \"short\": true},
+                {\"title\": \"Project\",     \"value\": \"$CI_PROJECT_PATH\",           \"short\": true},
+                {\"title\": \"Pipeline\",    \"value\": \"$CI_PIPELINE_URL\",           \"short\": false},
+                {\"title\": \"Ref\",         \"value\": \"$CI_COMMIT_REF_NAME\",        \"short\": true},
+                {\"title\": \"Status\",      \"value\": \"$STATUS\",                    \"short\": true}
+              ]
+            }]
+          }" \
+          "$COMPLIANCE_SLACK_WEBHOOK"
+        echo "Compliance team notified via Slack."
+      else
+        echo "COMPLIANCE_SLACK_WEBHOOK not set — skipping notification."
+      fi
+  allow_failure: true  # Notification failure should not block the compliance record
+  rules:
+    - when: always

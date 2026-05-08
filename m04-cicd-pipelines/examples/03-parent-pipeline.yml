@@ -1,0 +1,173 @@
+# =============================================================================
+# M04 Example 03: Parent Pipeline (Monorepo Splitter)
+# =============================================================================
+# This is the PARENT pipeline for a monorepo containing:
+#   - backend/    (Go microservice)
+#   - frontend/   (React SPA)
+#   - infra/      (Terraform)
+#
+# Problem: A single .gitlab-ci.yml gets unwieldy in a monorepo. Different teams
+# own different components and need independent pipelines.
+#
+# Solution: Parent-child pipelines.
+#   - The parent pipeline (this file) detects which components changed
+#   - It triggers component-specific child pipelines using trigger: include:
+#   - strategy: depend causes the parent to wait for children and reflect status
+#
+# File locations assumed:
+#   .gitlab-ci.yml              ← this parent pipeline
+#   backend/.gitlab-ci.yml      ← backend child pipeline
+#   frontend/.gitlab-ci.yml     ← frontend child pipeline (see 04-child-pipeline.yml)
+#   infra/.gitlab-ci.yml        ← infra child pipeline
+# =============================================================================
+
+stages:
+  - detect-changes
+  - trigger-pipelines
+  - integration-tests
+
+# =============================================================================
+# STAGE: detect-changes
+# =============================================================================
+# This job creates a dotenv artifact that downstream trigger jobs consume.
+# It's more powerful than rules: changes: because it can handle complex
+# monorepo logic (e.g., shared library changes should trigger all components).
+
+detect-changes:
+  stage: detect-changes
+  image: alpine:3.19
+  script:
+    - apk add --no-cache git
+    # Determine the base commit to diff against
+    - |
+      if [ "$CI_PIPELINE_SOURCE" = "merge_request_event" ]; then
+        BASE_SHA="$CI_MERGE_REQUEST_DIFF_BASE_SHA"
+      else
+        BASE_SHA="$CI_COMMIT_BEFORE_SHA"
+      fi
+    - echo "Diffing against: $BASE_SHA"
+    # Detect which directories have changed
+    - CHANGED=$(git diff --name-only $BASE_SHA HEAD 2>/dev/null || git diff --name-only HEAD~1 HEAD)
+    - echo "Changed files:"
+    - echo "$CHANGED"
+    # Set environment variables for each component
+    - |
+      if echo "$CHANGED" | grep -q "^backend/" || echo "$CHANGED" | grep -q "^shared/"; then
+        echo "BACKEND_CHANGED=true" >> changes.env
+      else
+        echo "BACKEND_CHANGED=false" >> changes.env
+      fi
+    - |
+      if echo "$CHANGED" | grep -q "^frontend/" || echo "$CHANGED" | grep -q "^shared/"; then
+        echo "FRONTEND_CHANGED=true" >> changes.env
+      else
+        echo "FRONTEND_CHANGED=false" >> changes.env
+      fi
+    - |
+      if echo "$CHANGED" | grep -q "^infra/"; then
+        echo "INFRA_CHANGED=true" >> changes.env
+      else
+        echo "INFRA_CHANGED=false" >> changes.env
+      fi
+    # Always run on the default branch (full build on main)
+    - |
+      if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ]; then
+        echo "BACKEND_CHANGED=true" >> changes.env
+        echo "FRONTEND_CHANGED=true" >> changes.env
+        echo "INFRA_CHANGED=true" >> changes.env
+      fi
+    - cat changes.env
+  artifacts:
+    reports:
+      # dotenv artifacts expose the variables to jobs that list this job in needs:
+      dotenv: changes.env
+
+# =============================================================================
+# STAGE: trigger-pipelines
+# All trigger jobs run in parallel (same stage), each gated by the
+# corresponding CHANGED variable from the detect-changes dotenv artifact.
+# =============================================================================
+
+trigger-backend:
+  stage: trigger-pipelines
+  # needs: the detect-changes job, and download its dotenv artifact
+  needs:
+    - job: detect-changes
+      artifacts: true
+  # rules: use the variable set by detect-changes
+  rules:
+    - if: $BACKEND_CHANGED == "true"
+  trigger:
+    # include: specifies the child pipeline YAML file in this same repository
+    include:
+      - local: backend/.gitlab-ci.yml
+    # strategy: depend — this trigger job will:
+    #   1. Start the child pipeline
+    #   2. Wait for it to complete
+    #   3. Reflect the child's pass/fail status
+    # Without this, the trigger job succeeds immediately after starting the child.
+    strategy: depend
+  variables:
+    # Pass variables to the child pipeline
+    PARENT_PIPELINE_ID: $CI_PIPELINE_ID
+    DEPLOY_ENV: $CI_ENVIRONMENT_NAME
+
+trigger-frontend:
+  stage: trigger-pipelines
+  needs:
+    - job: detect-changes
+      artifacts: true
+  rules:
+    - if: $FRONTEND_CHANGED == "true"
+  trigger:
+    include:
+      - local: frontend/.gitlab-ci.yml
+    strategy: depend
+  variables:
+    PARENT_PIPELINE_ID: $CI_PIPELINE_ID
+    NODE_ENV: production
+
+trigger-infra:
+  stage: trigger-pipelines
+  needs:
+    - job: detect-changes
+      artifacts: true
+  rules:
+    - if: $INFRA_CHANGED == "true"
+    # Infrastructure changes are manual in production, automatic in non-prod
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+      allow_failure: true
+  trigger:
+    include:
+      - local: infra/.gitlab-ci.yml
+    strategy: depend
+  variables:
+    PARENT_PIPELINE_ID: $CI_PIPELINE_ID
+    TF_VAR_environment: $CI_ENVIRONMENT_NAME
+
+# =============================================================================
+# STAGE: integration-tests
+# Runs only after ALL child pipelines complete. Tests the integrated system.
+# =============================================================================
+
+integration-smoke-tests:
+  stage: integration-tests
+  image: python:3.12-slim
+  # Only run on the default branch after all component pipelines finish
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  needs:
+    # Wait for all trigger jobs (which in turn wait for their child pipelines
+    # because of strategy: depend)
+    - job: trigger-backend
+      optional: true   # optional: true means this job runs even if trigger-backend was skipped
+    - job: trigger-frontend
+      optional: true
+  script:
+    - pip install --quiet requests pytest
+    - echo "Running integration smoke tests against staging..."
+    - pytest tests/smoke/ -v --tb=short
+  environment:
+    name: staging
+    url: https://staging.example.com

@@ -1,0 +1,206 @@
+# =============================================================================
+# Praefect Configuration (praefect.toml)
+# =============================================================================
+# Praefect is the HA proxy layer in front of a Gitaly Cluster.
+# This configuration defines a 3-node Gitaly cluster:
+#   - gitaly-1: primary (in the absence of failover)
+#   - gitaly-2: secondary
+#   - gitaly-3: secondary
+#
+# Praefect's PostgreSQL database tracks:
+#   - Which node is primary for each repository
+#   - Generation numbers (replication progress)
+#   - Replication queue (pending async replications)
+#
+# Location: /etc/praefect/config.toml
+# (Or /etc/gitlab/praefect.toml for Omnibus-managed Praefect)
+#
+# PREREQUISITES:
+#   1. PostgreSQL database with Praefect schema initialised:
+#      praefect -config /etc/praefect/config.toml sql-migrate
+#   2. All three Gitaly nodes running and reachable from Praefect
+#   3. TLS certificates generated for Gitaly nodes (if TLS enabled)
+#   4. Auth tokens matching across Praefect and all Gitaly nodes
+# =============================================================================
+
+# =============================================================================
+# Network: Praefect Listen Addresses
+# =============================================================================
+
+# listen_addr: where Praefect accepts gRPC connections from GitLab components.
+# Rails, Workhorse, and Sidekiq connect here instead of directly to Gitaly.
+# From their perspective, this IS Gitaly.
+listen_addr = "0.0.0.0:2305"
+
+# tls_listen_addr: TLS-encrypted gRPC endpoint.
+# Use this if Praefect and GitLab components communicate over the network.
+tls_listen_addr = "0.0.0.0:3305"
+
+# prometheus_listen_addr: Prometheus metrics scrape endpoint.
+# Exposes: replication lag, queue depth, node health, request latency.
+prometheus_listen_addr = "0.0.0.0:9652"
+
+# =============================================================================
+# TLS Configuration
+# =============================================================================
+# Praefect presents this certificate to clients (Rails, Workhorse).
+# The CA that signed this cert must be trusted by the GitLab Rails app.
+
+[tls]
+certificate_path = "/etc/praefect/ssl/praefect.crt"
+key_path = "/etc/praefect/ssl/praefect.key"
+
+# =============================================================================
+# Authentication
+# =============================================================================
+# All clients (Rails, Workhorse) must present this token to Praefect.
+# Must match: gitlab_rails['gitaly_token'] in gitlab.rb
+#
+# Note: This is Praefect's auth token (client → Praefect).
+# The Gitaly node auth tokens (Praefect → Gitaly) are configured per-node below.
+
+[auth]
+token = "PRAEFECT_EXTERNAL_TOKEN_REPLACE_WITH_REAL_VALUE"
+transitioning = false  # Set true during token rotation; allows both old and new token temporarily
+
+# =============================================================================
+# PostgreSQL Connection
+# =============================================================================
+# Praefect requires a PostgreSQL database. This is separate from GitLab's main
+# PostgreSQL database (though they can be on the same PostgreSQL server with
+# different databases if resource constraints require it).
+#
+# Production recommendation: Use a managed PostgreSQL service (RDS, Cloud SQL,
+# Azure Database for PostgreSQL) or deploy Patroni for HA PostgreSQL.
+
+[database]
+# host: PostgreSQL host or PgBouncer host (recommended: use PgBouncer for connection pooling)
+# If using PgBouncer, ensure it's in "transaction" pooling mode for Praefect
+host = "praefect-postgresql.internal"
+port = 5432
+user = "praefect"
+password = "PRAEFECT_DB_PASSWORD_REPLACE_WITH_REAL_VALUE"
+dbname = "praefect_production"
+
+# sslmode: how Praefect connects to PostgreSQL
+# "require"     = require SSL but don't verify certificate
+# "verify-full" = require SSL and verify CA + hostname (production recommendation)
+# "disable"     = no SSL (only for trusted local connections)
+sslmode = "require"
+
+# sslrootcert: CA certificate to verify the PostgreSQL server's TLS cert
+# sslrootcert = "/etc/praefect/ssl/postgres-ca.crt"
+
+# =============================================================================
+# Failover Configuration
+# =============================================================================
+
+[failover]
+# enabled: whether Praefect should automatically promote a secondary when
+# the primary becomes unhealthy.
+# false = Praefect detects primary failure and serves reads from secondaries,
+#         but does NOT auto-promote. Operator must manually promote.
+# true  = Praefect automatically promotes the secondary with the highest
+#         generation number.
+#
+# Recommendation: Start with false, observe failure patterns, enable true
+# after validating your node recovery procedures.
+enabled = true
+
+# election_strategy: how Praefect decides which node becomes the new primary.
+# "per_repository" = each repository can have a different primary (default, recommended)
+#                    This maximises data availability: a repo on gitaly-2 can
+#                    be served by gitaly-2 even if gitaly-1 is primary for others.
+# "sql"            = global primary — all repositories use the same primary node
+#                    Simpler but all repos are unavailable if one node fails.
+election_strategy = "per_repository"
+
+# =============================================================================
+# Virtual Storage Definition
+# =============================================================================
+# A virtual storage is the logical storage that GitLab sees.
+# It maps to a set of physical Gitaly nodes.
+# GitLab is configured with "virtual_storage: default" which maps to this cluster.
+
+[[virtual_storage]]
+# name: must match the storage name in /etc/gitlab/gitlab.rb:
+#   git_data_dirs = { "default" => { "gitaly_address" => "tcp://praefect:2305", ... } }
+name = "default"
+
+# default_replication_factor: how many nodes should hold each repository.
+# Must be <= number of nodes.
+# 3 nodes, factor 3 = every repository is on all 3 nodes (maximum durability)
+# 3 nodes, factor 2 = every repository is on 2 of 3 nodes (lower disk usage)
+default_replication_factor = 3
+
+# ─── Gitaly Node: gitaly-1 (will be initial primary) ──────────────────────
+[[virtual_storage.node]]
+# storage: must match the [[storage]] name in gitaly-1's gitaly.toml
+# This is how Praefect identifies this node in the database records.
+storage = "gitaly-1"
+
+# address: gRPC address of this Gitaly node. Praefect connects here.
+# Format: "tcp://<host>:<port>" or "tls://<host>:<port>" or "unix://<path>"
+# Use TLS if Gitaly nodes are on separate hosts/networks.
+address = "tls://gitaly-1.internal:8076"
+
+# token: auth token for Praefect → gitaly-1 communication.
+# Must match [auth].token in gitaly-1's gitaly.toml.
+# Can be the same token across all nodes (simpler) or different per node.
+token = "GITALY_INTERNAL_TOKEN_REPLACE_WITH_REAL_VALUE"
+
+# ─── Gitaly Node: gitaly-2 ────────────────────────────────────────────────
+[[virtual_storage.node]]
+storage = "gitaly-2"
+address = "tls://gitaly-2.internal:8076"
+token = "GITALY_INTERNAL_TOKEN_REPLACE_WITH_REAL_VALUE"
+
+# ─── Gitaly Node: gitaly-3 ────────────────────────────────────────────────
+[[virtual_storage.node]]
+storage = "gitaly-3"
+address = "tls://gitaly-3.internal:8076"
+token = "GITALY_INTERNAL_TOKEN_REPLACE_WITH_REAL_VALUE"
+
+# =============================================================================
+# Replication Configuration
+# =============================================================================
+
+[reconciliation]
+# scheduling_interval: how often Praefect checks for repositories that need
+# reconciliation (replicas that are behind the primary).
+scheduling_interval = "1m"
+
+# histogram_buckets: latency distribution for reconciliation operations.
+histogram_buckets = [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0]
+
+# =============================================================================
+# Logging
+# =============================================================================
+
+[logging]
+dir = "/var/log/gitlab/praefect"
+format = "json"
+level = "info"
+
+# =============================================================================
+# Prometheus Metrics Reference
+# =============================================================================
+# Key metrics exposed at prometheus_listen_addr/metrics:
+#
+# gitaly_praefect_replication_queue_depth
+#   Number of pending replication jobs.
+#   Alert if > 1000 for more than 5 minutes (see 02-prometheus-alerts.yml).
+#
+# gitaly_praefect_node_health
+#   Gauge: 1 = healthy, 0 = unhealthy per node.
+#   Alert if any node is 0 for more than 3 minutes.
+#
+# gitaly_praefect_replication_latency_seconds
+#   Histogram: how long it takes to complete a replication job.
+#   Alert if p95 > 30 seconds.
+#
+# gitaly_praefect_connections_total
+#   Total gRPC connections to Praefect.
+#
+# gitaly_grpc_server_handled_total
+#   gRPC method call counts and status codes.

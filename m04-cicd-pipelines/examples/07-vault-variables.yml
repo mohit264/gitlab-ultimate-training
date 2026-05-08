@@ -1,0 +1,229 @@
+# =============================================================================
+# M04 Example 07: HashiCorp Vault Integration via secrets: keyword
+# =============================================================================
+# This pipeline retrieves secrets from HashiCorp Vault using GitLab's native
+# JWT authentication integration. No long-lived Vault tokens are stored in
+# GitLab CI variables.
+#
+# ─── Authentication Flow ─────────────────────────────────────────────────────
+#
+#  GitLab Runner          GitLab Server           HashiCorp Vault
+#       │                      │                        │
+#       │  1. Request JWT      │                        │
+#       │─────────────────────▶│                        │
+#       │                      │                        │
+#       │  2. Short-lived JWT  │                        │
+#       │◀─────────────────────│                        │
+#       │                      │                        │
+#       │  3. POST /auth/jwt/login (JWT + role name)    │
+#       │──────────────────────────────────────────────▶│
+#       │                      │                        │
+#       │                      │  4. Vault validates JWT│
+#       │                      │     against JWKS at:   │
+#       │                      │     gitlab.com/-/jwks  │
+#       │                      │                        │
+#       │  5. Vault token (with policy)                 │
+#       │◀──────────────────────────────────────────────│
+#       │                      │                        │
+#       │  6. GET /secret/data/myapp/prod (Vault token) │
+#       │──────────────────────────────────────────────▶│
+#       │                      │                        │
+#       │  7. Secret value                              │
+#       │◀──────────────────────────────────────────────│
+#       │                      │                        │
+#       │  8. Inject as env var or file                 │
+#       └──────────────────────┘
+#
+# ─── Vault Setup (run once by admin) ─────────────────────────────────────────
+# Enable JWT auth:
+#   vault auth enable jwt
+#   vault write auth/jwt/config \
+#     jwks_url="https://gitlab.com/-/jwks" \
+#     bound_issuer="https://gitlab.com"
+#
+# Create a policy:
+#   vault policy write myapp-deploy - <<EOF
+#   path "secret/data/myapp/*" { capabilities = ["read"] }
+#   EOF
+#
+# Create a role (bound to this specific project):
+#   vault write auth/jwt/role/myapp-deploy \
+#     role_type="jwt" \
+#     policies="myapp-deploy" \
+#     token_explicit_max_ttl="1h" \
+#     user_claim="user_email" \
+#     bound_claims_type="glob" \
+#     bound_claims='{"project_id":"123","ref_type":"branch","ref":"main"}'
+#     # bound_claims ensures only pipelines from this project/branch can use this role
+#
+# ─── GitLab CI Variables Required ────────────────────────────────────────────
+# VAULT_SERVER_URL  : e.g., https://vault.example.com:8200
+# VAULT_AUTH_ROLE   : the Vault role name (e.g., "myapp-deploy")
+# =============================================================================
+
+stages:
+  - test
+  - deploy
+
+variables:
+  VAULT_SERVER_URL: $VAULT_SERVER_URL  # Set in GitLab CI/CD Settings > Variables
+  VAULT_AUTH_ROLE: myapp-deploy
+
+# =============================================================================
+# STAGE: test
+# Demonstrates reading a single secret and using it as an environment variable
+# =============================================================================
+
+test-with-vault-secret:
+  stage: test
+  image: python:3.12-slim
+  # secrets: is where the Vault integration lives.
+  # GitLab Runner handles JWT auth and secret retrieval automatically.
+  secrets:
+    # DB_PASSWORD becomes an environment variable in the job
+    DB_PASSWORD:
+      vault:
+        # engine: specifies the Vault secrets engine type
+        engine:
+          name: kv-v2         # KV v2 is the recommended secrets engine
+          path: secret        # The mount path of the engine
+        # path: the path within the engine to the secret
+        path: myapp/database
+        # field: the field within the secret to read
+        field: password
+      # file: false means the secret is injected as an env var (not a file)
+      file: false
+    DB_USERNAME:
+      vault:
+        engine:
+          name: kv-v2
+          path: secret
+        path: myapp/database
+        field: username
+      file: false
+  script:
+    - echo "Connecting to database with retrieved credentials..."
+    # The variable is available but should NOT be echoed in real pipelines
+    - python -c "import os; print('DB_USERNAME is set:', bool(os.environ.get('DB_USERNAME')))"
+    - pytest tests/ -v
+
+# =============================================================================
+# STAGE: deploy
+# Demonstrates reading multiple secrets including a certificate file
+# =============================================================================
+
+deploy-production:
+  stage: deploy
+  image: alpine:3.19
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+  secrets:
+    # AWS credentials for S3/ECR access
+    AWS_ACCESS_KEY_ID:
+      vault:
+        engine:
+          name: kv-v2
+          path: secret
+        path: myapp/aws
+        field: access_key_id
+      file: false
+    AWS_SECRET_ACCESS_KEY:
+      vault:
+        engine:
+          name: kv-v2
+          path: secret
+        path: myapp/aws
+        field: secret_access_key
+      file: false
+    # TLS certificate — stored as a FILE (not env var) because it's multi-line
+    # GitLab writes the content to a temporary file and sets the variable to the path
+    TLS_CERT:
+      vault:
+        engine:
+          name: kv-v2
+          path: secret
+        path: myapp/tls
+        field: certificate
+      file: true  # Variable value will be the PATH to a temp file, not the cert itself
+    TLS_KEY:
+      vault:
+        engine:
+          name: kv-v2
+          path: secret
+        path: myapp/tls
+        field: private_key
+      file: true
+    # API token for the deployment platform
+    DEPLOY_API_TOKEN:
+      vault:
+        engine:
+          name: kv-v2
+          path: secret
+        path: myapp/deploy
+        field: api_token
+      file: false
+  before_script:
+    - apk add --no-cache aws-cli curl
+  script:
+    - echo "Starting production deployment..."
+    # AWS credentials are available as standard env vars
+    - aws sts get-caller-identity
+    # TLS cert was written to a file — use the path variable
+    - echo "TLS cert file location: $TLS_CERT"
+    - ls -la "$TLS_CERT"  # Confirm the file exists
+    # Deploy using retrieved credentials
+    - |
+      curl --fail --silent \
+        --header "Authorization: Bearer $DEPLOY_API_TOKEN" \
+        --cert "$TLS_CERT" --key "$TLS_KEY" \
+        --request POST \
+        "$DEPLOY_ENDPOINT/deployments" \
+        --data "{\"version\": \"$CI_COMMIT_SHORT_SHA\", \"env\": \"production\"}"
+    - echo "Deployment initiated for $CI_COMMIT_SHORT_SHA"
+  environment:
+    name: production
+    url: https://myapp.example.com
+
+# =============================================================================
+# Advanced: Using a different Vault role per environment
+# Demonstrates environment-based secret access control
+# =============================================================================
+
+deploy-staging:
+  stage: deploy
+  image: alpine:3.19
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  variables:
+    # Use a less-privileged Vault role for staging
+    VAULT_AUTH_ROLE: myapp-staging
+  secrets:
+    DEPLOY_API_TOKEN:
+      vault:
+        engine:
+          name: kv-v2
+          path: secret
+        # Different path for staging secrets
+        path: myapp/staging/deploy
+        field: api_token
+      file: false
+    DB_PASSWORD:
+      vault:
+        engine:
+          name: kv-v2
+          path: secret
+        path: myapp/staging/database
+        field: password
+      file: false
+  script:
+    - apk add --no-cache curl
+    - echo "Deploying to staging with staging-scoped credentials..."
+    - |
+      curl --fail --silent \
+        --header "Authorization: Bearer $DEPLOY_API_TOKEN" \
+        "$DEPLOY_ENDPOINT/deployments" \
+        --data "{\"version\": \"$CI_COMMIT_SHORT_SHA\", \"env\": \"staging\"}"
+  environment:
+    name: staging
+    url: https://staging.myapp.example.com

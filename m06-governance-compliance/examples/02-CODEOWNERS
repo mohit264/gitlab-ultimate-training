@@ -1,0 +1,151 @@
+# =============================================================================
+# CODEOWNERS — Monorepo Code Ownership Definition
+# =============================================================================
+# GitLab CODEOWNERS file for a monorepo containing:
+#   backend/        Go microservice API
+#   frontend/       React SPA
+#   mobile/         React Native app
+#   infrastructure/ Terraform and Helm charts
+#   security/       Security policy project references
+#   compliance/     Compliance pipeline definitions
+#   docs/           Technical documentation
+#   .gitlab-ci.yml  Root CI pipeline (monorepo orchestrator)
+#
+# SYNTAX:
+#   <file pattern>  @username  @group/subgroup  ...
+#   Last matching rule wins (unlike .gitignore where first match wins)
+#
+# SETUP REQUIREMENTS:
+#   - Users/groups must have at least Reporter role on the project
+#   - Groups must be specified by path: @myorg/my-group
+#   - Individual users: @username
+#   - Enable "Code owner approval" in Settings > Merge Requests
+#
+# HOW IT WORKS:
+#   When a file matching a pattern is changed in an MR, the listed
+#   owner(s) are automatically added as REQUIRED approvers for that MR.
+# =============================================================================
+
+# ─── Default Owners ──────────────────────────────────────────────────────────
+# Applies to any file not covered by a more specific rule below.
+# The platform team must approve changes to any unowned file.
+*                               @myorg/platform-team
+
+# ─── Root-Level Files ─────────────────────────────────────────────────────────
+# Critical root-level configuration files require specific approval
+
+# The CI pipeline configuration — only platform team can modify CI
+/.gitlab-ci.yml                 @myorg/platform-team
+
+# Dependency files at root level — security must review
+/requirements.txt               @myorg/security-team @myorg/backend-leads
+/requirements-dev.txt           @myorg/backend-leads
+/package.json                   @myorg/security-team @myorg/frontend-leads
+/package-lock.json              @myorg/frontend-leads
+/yarn.lock                      @myorg/frontend-leads
+/go.mod                         @myorg/security-team @myorg/backend-leads
+/go.sum                         @myorg/backend-leads
+
+# This CODEOWNERS file itself — both platform and security must approve changes
+/CODEOWNERS                     @myorg/platform-team @myorg/security-team
+
+# Docker files at root
+/Dockerfile                     @myorg/platform-team @myorg/security-team
+/docker-compose*.yml            @myorg/platform-team
+
+# Kubernetes manifests at root
+/k8s/                           @myorg/infrastructure-team
+
+# ─── Backend ─────────────────────────────────────────────────────────────────
+/backend/                       @myorg/backend-leads
+
+# Authentication and authorisation code — requires security review
+/backend/internal/auth/         @myorg/security-team @myorg/backend-leads
+/backend/internal/middleware/   @myorg/security-team @myorg/backend-leads
+
+# API handlers — backend lead approval sufficient
+/backend/internal/handlers/     @myorg/backend-leads
+
+# Database migrations — DBA and backend lead
+/backend/migrations/            @myorg/dba-team @myorg/backend-leads
+
+# Backend CI configuration — platform team must review
+/backend/.gitlab-ci.yml         @myorg/platform-team @myorg/backend-leads
+
+# ─── Frontend ────────────────────────────────────────────────────────────────
+/frontend/                      @myorg/frontend-leads
+
+# Authentication flows in the frontend — security review required
+/frontend/src/auth/             @myorg/security-team @myorg/frontend-leads
+/frontend/src/components/Login* @myorg/security-team @myorg/frontend-leads
+
+# Public-facing API client — security review for new endpoints
+/frontend/src/api/              @myorg/security-team @myorg/frontend-leads
+
+# Frontend CI configuration
+/frontend/.gitlab-ci.yml        @myorg/platform-team @myorg/frontend-leads
+
+# ─── Mobile ──────────────────────────────────────────────────────────────────
+/mobile/                        @myorg/mobile-leads
+
+# Certificate and signing configuration — security + mobile leads
+/mobile/android/app/            @myorg/security-team @myorg/mobile-leads
+/mobile/ios/                    @myorg/security-team @myorg/mobile-leads
+
+# ─── Infrastructure ──────────────────────────────────────────────────────────
+# All infrastructure changes require infrastructure team approval
+/infrastructure/                @myorg/infrastructure-team
+
+# Terraform — infrastructure + security for cloud IAM changes
+/infrastructure/terraform/      @myorg/infrastructure-team @myorg/security-team
+
+# IAM and secrets management — strict: both teams required
+/infrastructure/terraform/iam/  @myorg/infrastructure-team @myorg/security-team
+/infrastructure/terraform/kms/  @myorg/infrastructure-team @myorg/security-team
+
+# Kubernetes Helm charts
+/infrastructure/helm/           @myorg/infrastructure-team @myorg/platform-team
+
+# Network policies — security review always required
+/infrastructure/terraform/vpc/  @myorg/infrastructure-team @myorg/security-team
+/infrastructure/terraform/sg/   @myorg/infrastructure-team @myorg/security-team
+
+# ─── Security ────────────────────────────────────────────────────────────────
+# The security directory contains security policy definitions.
+# Only the security team can modify these.
+/security/                      @myorg/security-team
+
+# MR approval policies — ultra-sensitive
+/security/policies/             @myorg/security-team @myorg/ciso
+
+# ─── Compliance ──────────────────────────────────────────────────────────────
+# Compliance pipeline definitions — security team and compliance officer
+/compliance/                    @myorg/security-team @myorg/compliance-officer
+
+# ─── Documentation ───────────────────────────────────────────────────────────
+/docs/                          @myorg/technical-writers @myorg/platform-team
+
+# Architecture Decision Records (ADRs) — requires architect approval
+/docs/adr/                      @myorg/architects
+
+# Security documentation
+/docs/security/                 @myorg/security-team
+
+# ─── CI/CD Templates and Shared Configuration ────────────────────────────────
+/.gitlab/                       @myorg/platform-team
+
+# CI templates — platform team must approve all template changes
+/.gitlab/ci/                    @myorg/platform-team
+
+# Merge request templates — platform or product team
+/.gitlab/merge_request_templates/ @myorg/platform-team @myorg/product-team
+
+# ─── Configuration Files ─────────────────────────────────────────────────────
+# ESLint, Prettier, and other tool configuration
+/.eslintrc*                     @myorg/frontend-leads
+/.prettierrc*                   @myorg/frontend-leads
+/pyproject.toml                 @myorg/backend-leads
+/.golangci.yml                  @myorg/backend-leads
+
+# Pre-commit hooks — platform + security (hooks can affect security scans)
+/.pre-commit-config.yaml        @myorg/platform-team @myorg/security-team

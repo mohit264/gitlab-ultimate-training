@@ -1,0 +1,249 @@
+# =============================================================================
+# M04 Example 02: DAG Pipeline using needs:
+# =============================================================================
+# DAG = Directed Acyclic Graph
+#
+# By default, GitLab executes stages sequentially. All jobs in stage N must
+# complete before any job in stage N+1 can start — even if a specific test
+# job only depends on one specific build job.
+#
+# The needs: keyword breaks this constraint. A job with needs: starts as soon
+# as ALL jobs listed in its needs: block complete, regardless of whether other
+# jobs in the same or earlier stages are still running.
+#
+# ─── Duration Analysis (this pipeline) ───────────────────────────────────────
+#
+# Without DAG (sequential stages):
+#   Stage build:   max(build-api:3m, build-ui:7m, build-db:1m) = 7 min
+#   Stage test:    max(test-api:4m,  test-ui:5m,  test-db:2m)  = 5 min
+#   Stage package: max(package-api:2m, package-ui:2m)           = 2 min
+#   Stage deploy:  deploy-staging: 1 min
+#   TOTAL:  7 + 5 + 2 + 1 = 15 minutes
+#
+# With DAG (needs:):
+#   test-api starts at 3m (after build-api), ends at 7m
+#   test-ui  starts at 7m (after build-ui),  ends at 12m   ← critical path
+#   test-db  starts at 1m (after build-db),  ends at 3m
+#   package-api starts at 7m (after test-api), ends at 9m
+#   package-ui  starts at 12m (after test-ui), ends at 14m ← critical path
+#   deploy-staging starts at 14m, ends at 15m
+#   TOTAL:  15 minutes (same in this case because test-ui is the bottleneck)
+#
+# DAG provides the most benefit when test jobs have very different durations
+# and some fast tests unlock long downstream chains.
+#
+# Better example: if test-api were 0.5m and package-api triggered a 5-minute
+# security scan, DAG would allow that scan to start at 3.5m instead of 12m.
+# =============================================================================
+
+stages:
+  - build
+  - test
+  - package
+  - deploy
+
+variables:
+  REGISTRY: registry.gitlab.com
+  IMAGE_TAG: $CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA
+
+# =============================================================================
+# STAGE: build  (all run in parallel, no dependencies)
+# =============================================================================
+
+build-api:
+  stage: build
+  image: golang:1.22-alpine
+  script:
+    - echo "Building Go API service... (~3 minutes)"
+    - go build -o bin/api ./cmd/api/
+    - go vet ./...
+  artifacts:
+    expire_in: 1 hour
+    paths:
+      - bin/api
+  # No needs: here — this is a root node in the DAG
+
+build-ui:
+  stage: build
+  image: node:20-alpine
+  script:
+    - echo "Building React UI... (~7 minutes, this is the slow one)"
+    - npm ci --prefer-offline
+    - npm run build
+    - npm run typecheck
+  artifacts:
+    expire_in: 1 hour
+    paths:
+      - ui/dist/
+  cache:
+    key:
+      files:
+        - package-lock.json
+    paths:
+      - node_modules/
+
+build-db-migrations:
+  stage: build
+  image: python:3.12-slim
+  script:
+    - echo "Validating DB migration files... (~1 minute)"
+    - pip install --quiet alembic sqlalchemy
+    - alembic check
+  artifacts:
+    expire_in: 1 hour
+    paths:
+      - alembic/
+
+# =============================================================================
+# STAGE: test  (each test job uses needs: to start immediately after its build)
+# =============================================================================
+
+test-api:
+  stage: test
+  image: golang:1.22-alpine
+  # needs: — this job starts as soon as build-api completes.
+  # It does NOT wait for build-ui or build-db-migrations.
+  needs:
+    - job: build-api
+      # artifacts: true means: download the artifacts from build-api into this job
+      artifacts: true
+  script:
+    - echo "Running Go unit and integration tests... (~4 minutes)"
+    - go test ./... -coverprofile=coverage.out -v 2>&1 | tee test-output.txt
+    - go tool cover -html=coverage.out -o coverage.html
+  services:
+    - postgres:15-alpine
+  variables:
+    POSTGRES_DB: api_test
+    POSTGRES_USER: api
+    POSTGRES_PASSWORD: test
+    DATABASE_URL: postgresql://api:test@postgres/api_test
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - coverage.html
+    reports:
+      junit: test-output.txt
+
+test-ui:
+  stage: test
+  image: node:20-alpine
+  # needs: — starts as soon as build-ui completes.
+  needs:
+    - job: build-ui
+      artifacts: true
+  script:
+    - echo "Running Jest unit tests and Playwright E2E... (~5 minutes)"
+    - npm ci --prefer-offline
+    - npm run test:unit -- --coverage
+    - npm run test:e2e
+  artifacts:
+    when: always
+    expire_in: 1 week
+    reports:
+      junit: reports/jest-junit.xml
+
+test-db-migrations:
+  stage: test
+  image: python:3.12-slim
+  # needs: — starts as soon as build-db-migrations completes.
+  needs:
+    - job: build-db-migrations
+      artifacts: true
+  services:
+    - postgres:15-alpine
+  variables:
+    POSTGRES_DB: migration_test
+    POSTGRES_USER: migrator
+    POSTGRES_PASSWORD: test
+    DATABASE_URL: postgresql://migrator:test@postgres/migration_test
+  script:
+    - echo "Running migration tests... (~2 minutes)"
+    - pip install --quiet alembic sqlalchemy psycopg2-binary
+    - alembic upgrade head
+    - alembic downgrade -1
+    - alembic upgrade head  # Verify round-trip
+
+# =============================================================================
+# STAGE: package (build Docker images after tests pass)
+# =============================================================================
+
+package-api:
+  stage: package
+  image: docker:24-dind
+  services:
+    - docker:24-dind
+  variables:
+    DOCKER_BUILDKIT: "1"
+  # needs: — starts as soon as test-api completes.
+  # Does NOT wait for test-ui or test-db-migrations.
+  needs:
+    - job: test-api
+      artifacts: true
+    - job: build-api
+      artifacts: true
+  script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+    - docker build --build-arg BINARY=bin/api -t $REGISTRY/$CI_PROJECT_PATH/api:$CI_COMMIT_SHORT_SHA .
+    - docker push $REGISTRY/$CI_PROJECT_PATH/api:$CI_COMMIT_SHORT_SHA
+  artifacts:
+    expire_in: 1 day
+    reports:
+      dotenv: api-image.env
+  after_script:
+    - echo "API_IMAGE=$REGISTRY/$CI_PROJECT_PATH/api:$CI_COMMIT_SHORT_SHA" > api-image.env
+
+package-ui:
+  stage: package
+  image: docker:24-dind
+  services:
+    - docker:24-dind
+  variables:
+    DOCKER_BUILDKIT: "1"
+  # needs: — starts as soon as test-ui completes.
+  needs:
+    - job: test-ui
+      artifacts: true
+    - job: build-ui
+      artifacts: true
+  script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+    - docker build -f Dockerfile.ui -t $REGISTRY/$CI_PROJECT_PATH/ui:$CI_COMMIT_SHORT_SHA .
+    - docker push $REGISTRY/$CI_PROJECT_PATH/ui:$CI_COMMIT_SHORT_SHA
+  artifacts:
+    expire_in: 1 day
+    reports:
+      dotenv: ui-image.env
+  after_script:
+    - echo "UI_IMAGE=$REGISTRY/$CI_PROJECT_PATH/ui:$CI_COMMIT_SHORT_SHA" > ui-image.env
+
+# =============================================================================
+# STAGE: deploy
+# =============================================================================
+
+deploy-staging:
+  stage: deploy
+  image: bitnami/kubectl:latest
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  # needs: — waits for BOTH package jobs to complete.
+  # This is important: deploy needs all images ready before proceeding.
+  needs:
+    - job: package-api
+      artifacts: true  # Pulls the API_IMAGE variable from dotenv artifact
+    - job: package-ui
+      artifacts: true  # Pulls the UI_IMAGE variable from dotenv artifact
+    - job: test-db-migrations  # Ensure migrations are valid before deploying
+      artifacts: false
+  script:
+    - echo "Deploying to staging..."
+    - echo "  API image: $API_IMAGE"
+    - echo "  UI image:  $UI_IMAGE"
+    - kubectl set image deployment/api api=$API_IMAGE --namespace staging
+    - kubectl set image deployment/ui  ui=$UI_IMAGE   --namespace staging
+    - kubectl rollout status deployment/api --namespace staging --timeout=5m
+    - kubectl rollout status deployment/ui  --namespace staging --timeout=5m
+  environment:
+    name: staging
+    url: https://staging.example.com

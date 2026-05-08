@@ -1,0 +1,103 @@
+# =============================================================================
+# M05 Example 02: GitLab Scan Execution Policy
+# =============================================================================
+# A Scan Execution Policy forces specific security scans to run on pipelines
+# in the policy's scope (group or project), regardless of what the project's
+# .gitlab-ci.yml contains.
+#
+# This file is stored in a dedicated SECURITY POLICY PROJECT.
+# The security policy project is linked to a group or project via:
+#   Security & Compliance > Policies > + Create Policy > Link to project
+#
+# File must be named: .gitlab/security-policies/policy.yml
+# (or the filename configured in the policy project settings)
+#
+# IMPORTANT: This is NOT a .gitlab-ci.yml file. It is a GitLab Security Policy
+# YAML that uses GitLab's policy schema format.
+#
+# Schema reference: https://docs.gitlab.com/ee/user/application_security/policies/scan-execution-policies.html
+# =============================================================================
+
+---
+scan_execution_policy:
+  # ─── Policy 1: SAST and Secret Detection on all branches ──────────────────
+  - name: Enforce SAST and Secret Detection on all branches
+    description: >
+      Ensures Static Application Security Testing and Secret Detection run on
+      every pipeline, regardless of what the project .gitlab-ci.yml contains.
+      This policy satisfies SOC 2 CC6.1 (logical access) and CC7.1 (system
+      monitoring) requirements.
+    enabled: true
+    # rules: define WHEN the policy-enforced scans run
+    rules:
+      # Rule: run on any push to any branch (pipeline = branch pipeline)
+      - type: pipeline
+        branches:
+          - "*"    # Wildcard: applies to ALL branches
+    # actions: define WHAT scans are enforced
+    actions:
+      # Enforce SAST scan
+      - scan: sast
+        # variables: override scanner configuration for this policy
+        variables:
+          SAST_EXCLUDED_PATHS: "tests/, spec/, node_modules/, .venv/, vendor/"
+          # Run all SAST analyzers applicable to the detected languages
+          SAST_DEFAULT_ANALYZERS: ""
+      # Enforce Secret Detection scan
+      - scan: secret_detection
+        variables:
+          # Enable historical scanning (scan ALL commits, not just the current push)
+          SECRET_DETECTION_HISTORIC_SCAN: "true"
+          # Exclude common false-positive paths
+          SECRET_DETECTION_EXCLUDED_PATHS: "tests/, spec/"
+
+  # ─── Policy 2: Full scanner suite on merge requests to protected branches ──
+  - name: Full security scan on MRs targeting main and release branches
+    description: >
+      Runs all applicable security scanners on merge requests that target
+      main or any release/* branch. Ensures no new vulnerabilities are
+      introduced via merge.
+    enabled: true
+    rules:
+      # Rule: run on MR pipelines targeting main or release/* branches
+      - type: pipeline
+        branches:
+          - main
+          - release/*
+    actions:
+      - scan: sast
+        variables:
+          SAST_EXCLUDED_PATHS: "tests/, spec/, node_modules/"
+      - scan: secret_detection
+      - scan: dependency_scanning
+        variables:
+          DS_DEFAULT_ANALYZERS: ""  # Auto-detect based on language
+      - scan: container_scanning
+        variables:
+          CS_SEVERITY_THRESHOLD: "medium"
+          # Scan the image built in this pipeline
+          CS_IMAGE: $CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA
+      - scan: license_scanning
+
+  # ─── Policy 3: DAST on scheduled nightly runs against staging ─────────────
+  - name: Nightly DAST scan against staging environment
+    description: >
+      Runs a full DAST scan against the staging environment nightly.
+      This catches runtime vulnerabilities that SAST cannot detect.
+      Schedule is configured separately in the project's CI/CD Schedules.
+    enabled: true
+    rules:
+      # Rule: only run on scheduled pipelines
+      - type: schedule
+        branches:
+          - main
+    actions:
+      - scan: dast
+        variables:
+          DAST_WEBSITE: https://staging.example.com
+          DAST_FULL_SCAN_ENABLED: "true"
+          DAST_REQUEST_HEADERS: "X-DAST-Scan: true"
+          # Authentication for DAST against authenticated endpoints
+          DAST_AUTH_URL: https://staging.example.com/api/auth/login
+          DAST_USERNAME: $DAST_SCAN_USERNAME  # Set in group CI variables
+          DAST_PASSWORD: $DAST_SCAN_PASSWORD  # Set as masked group CI variable

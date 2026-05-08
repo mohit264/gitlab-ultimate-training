@@ -1,0 +1,267 @@
+# =============================================================================
+# Prometheus Alerting Rules for Praefect / Gitaly Cluster
+# =============================================================================
+# File location: /etc/prometheus/rules/praefect-alerts.yml
+# Or configured in gitlab.rb: prometheus['rules_files']
+#
+# These rules should be imported into your Prometheus instance.
+# Alertmanager routes these alerts to PagerDuty/Slack/email.
+#
+# Metric sources:
+#   Praefect metrics: praefect:9652/metrics
+#   Gitaly metrics:   gitaly-N:9236/metrics
+#
+# Labels:
+#   severity: critical — requires immediate response (page on-call)
+#             warning  — requires attention within business hours
+# =============================================================================
+
+groups:
+  # ==========================================================================
+  # Group 1: Praefect Cluster Health
+  # ==========================================================================
+  - name: praefect.cluster.health
+    rules:
+      # ── Alert: Praefect Node Down ─────────────────────────────────────────
+      - alert: PraefectNodeDown
+        # The metric gitaly_praefect_connections_total is scraped from Praefect.
+        # If a Praefect instance is down, Prometheus will get a scrape error
+        # and this metric will be absent. `up == 0` detects scrape failures.
+        expr: up{job="praefect"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          team: platform
+          service: gitaly-cluster
+        annotations:
+          summary: "Praefect instance {{ $labels.instance }} is DOWN"
+          description: >
+            Praefect instance {{ $labels.instance }} has been unreachable for
+            more than 2 minutes. This means GitLab cannot process Git operations
+            routed to this Praefect node. Check: systemctl status praefect,
+            /var/log/gitlab/praefect/current.
+          runbook_url: "https://wiki.example.com/runbooks/praefect-node-down"
+
+      # ── Alert: All Praefect Nodes Down ────────────────────────────────────
+      - alert: PraefectClusterDown
+        expr: count(up{job="praefect"} == 1) == 0
+        for: 1m
+        labels:
+          severity: critical
+          team: platform
+          pagerduty: true
+        annotations:
+          summary: "ALL Praefect nodes are DOWN — complete Git outage"
+          description: >
+            No Praefect instances are responding. This is a complete Git
+            service outage. No pushes, pulls, or repository browsing possible.
+            Check: network connectivity, Praefect service status, PostgreSQL
+            connectivity (Praefect requires PostgreSQL to function).
+          runbook_url: "https://wiki.example.com/runbooks/praefect-cluster-down"
+
+  # ==========================================================================
+  # Group 2: Gitaly Node Health
+  # ==========================================================================
+  - name: praefect.gitaly.health
+    rules:
+      # ── Alert: Gitaly Node Unhealthy (as seen by Praefect) ───────────────
+      - alert: GitalyNodeUnhealthyViaPraefect
+        # gitaly_praefect_connections_total has labels for each gitaly node.
+        # The gitaly_praefect_node_health metric (if exposed) shows 0/1 per node.
+        # Alternative: check if Praefect can reach each Gitaly node.
+        expr: |
+          gitaly_praefect_connections_total{grpc_method="HealthCheck",grpc_code="OK"}
+          / on(storage)
+          (gitaly_praefect_connections_total{grpc_method="HealthCheck"})
+          < 0.5
+        for: 3m
+        labels:
+          severity: warning
+          team: platform
+          service: gitaly-cluster
+        annotations:
+          summary: "Gitaly node {{ $labels.storage }} is failing health checks"
+          description: >
+            Praefect health checks to Gitaly node {{ $labels.storage }} are
+            failing more than 50% of the time over the past 3 minutes.
+            This node may be overloaded or experiencing network issues.
+            Praefect may demote this node as primary.
+            Check: systemctl status gitaly on {{ $labels.storage }},
+            disk space (df -h), and system load.
+          runbook_url: "https://wiki.example.com/runbooks/gitaly-node-unhealthy"
+
+      # ── Alert: Gitaly Node Down (direct scrape) ───────────────────────────
+      - alert: GitalyNodeDown
+        expr: up{job="gitaly"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "Gitaly node {{ $labels.instance }} is DOWN"
+          description: >
+            Gitaly metrics endpoint on {{ $labels.instance }} is not responding.
+            This Gitaly node is likely down. Praefect will detect this and
+            failover primary responsibilities. However, if this is the only
+            remaining healthy node, reads and writes for some repos may fail.
+            Investigate immediately.
+          runbook_url: "https://wiki.example.com/runbooks/gitaly-node-down"
+
+  # ==========================================================================
+  # Group 3: Replication Health
+  # ==========================================================================
+  - name: praefect.replication
+    rules:
+      # ── Alert: Replication Queue Depth High ───────────────────────────────
+      - alert: PraefectReplicationQueueHigh
+        # High queue depth means secondaries are falling behind the primary.
+        # This increases the risk of data loss if the primary fails.
+        expr: gitaly_praefect_replication_queue_depth > 1000
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "Praefect replication queue depth is {{ $value }} (threshold: 1000)"
+          description: >
+            The Praefect replication queue has {{ $value }} pending jobs.
+            This means secondaries are lagging behind the primary.
+            Possible causes: (1) secondary node overloaded or slow,
+            (2) network congestion between Praefect and Gitaly nodes,
+            (3) large repository being replicated (normal for bulk imports).
+            Check replication lag metrics and Gitaly node resources.
+          runbook_url: "https://wiki.example.com/runbooks/praefect-replication-lag"
+
+      # ── Alert: Replication Queue Critical ─────────────────────────────────
+      - alert: PraefectReplicationQueueCritical
+        expr: gitaly_praefect_replication_queue_depth > 10000
+        for: 2m
+        labels:
+          severity: critical
+          team: platform
+          pagerduty: true
+        annotations:
+          summary: "Praefect replication queue is critically high: {{ $value }} jobs"
+          description: >
+            The replication queue has {{ $value }} pending jobs.
+            At this level, secondaries may be hours behind the primary.
+            Risk of significant data loss if the primary fails.
+            Check: Gitaly secondary node CPU, disk I/O, and network.
+            Consider temporarily suspending non-critical background jobs.
+          runbook_url: "https://wiki.example.com/runbooks/praefect-replication-critical"
+
+      # ── Alert: Replication Latency High ───────────────────────────────────
+      - alert: PraefectReplicationLatencyHigh
+        # P95 of replication job completion time > 60 seconds
+        expr: |
+          histogram_quantile(0.95,
+            rate(gitaly_praefect_replication_latency_seconds_bucket[5m])
+          ) > 60
+        for: 10m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "P95 replication latency is {{ $value }}s (threshold: 60s)"
+          description: >
+            95th percentile of replication job completion time is {{ $value }}
+            seconds, above the 60-second threshold. Individual replication jobs
+            are taking longer than expected. This may indicate secondary nodes
+            are under load or have slow disks.
+          runbook_url: "https://wiki.example.com/runbooks/praefect-replication-slow"
+
+      # ── Alert: Replication Job Failures ───────────────────────────────────
+      - alert: PraefectReplicationFailures
+        expr: |
+          rate(gitaly_praefect_replication_queue_jobs_total{state="failed"}[15m]) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "Praefect replication jobs are failing at {{ $value | humanize }} failures/sec"
+          description: >
+            Replication jobs are failing. Failed jobs will be retried but
+            indicate an underlying issue (disk full, network error, Gitaly crash).
+            Check Praefect and Gitaly logs for error details.
+          runbook_url: "https://wiki.example.com/runbooks/praefect-replication-failures"
+
+  # ==========================================================================
+  # Group 4: Gitaly Performance
+  # ==========================================================================
+  - name: gitaly.performance
+    rules:
+      # ── Alert: Gitaly gRPC Error Rate High ────────────────────────────────
+      - alert: GitalyHighErrorRate
+        expr: |
+          rate(gitaly_grpc_server_handled_total{grpc_code!~"OK|NotFound|Canceled"}[5m])
+          / rate(gitaly_grpc_server_handled_total[5m])
+          > 0.05
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "Gitaly gRPC error rate is {{ $value | humanizePercentage }} on {{ $labels.instance }}"
+          description: >
+            More than 5% of gRPC requests to Gitaly {{ $labels.instance }}
+            are returning non-OK status codes (excluding NotFound and Canceled
+            which are expected). This may indicate disk issues, resource
+            exhaustion, or application errors.
+          runbook_url: "https://wiki.example.com/runbooks/gitaly-high-error-rate"
+
+      # ── Alert: Gitaly Disk Space Low ──────────────────────────────────────
+      - alert: GitalyDiskSpaceLow
+        expr: |
+          (
+            node_filesystem_avail_bytes{job="node-exporter", mountpoint="/var/opt/gitlab/git-data"}
+            / node_filesystem_size_bytes{job="node-exporter", mountpoint="/var/opt/gitlab/git-data"}
+          ) < 0.15
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "Gitaly disk space is below 15% on {{ $labels.instance }}"
+          description: >
+            Less than 15% disk space remaining on the Gitaly data volume on
+            {{ $labels.instance }}. Available: {{ $value | humanizePercentage }}.
+            Run git gc or expand the volume. Gitaly repack operations require
+            approximately 2x the repository size as temporary space.
+          runbook_url: "https://wiki.example.com/runbooks/gitaly-disk-space"
+
+      # ── Alert: Gitaly Disk Space Critical ────────────────────────────────
+      - alert: GitalyDiskSpaceCritical
+        expr: |
+          (
+            node_filesystem_avail_bytes{job="node-exporter", mountpoint="/var/opt/gitlab/git-data"}
+            / node_filesystem_size_bytes{job="node-exporter", mountpoint="/var/opt/gitlab/git-data"}
+          ) < 0.05
+        for: 2m
+        labels:
+          severity: critical
+          team: platform
+          pagerduty: true
+        annotations:
+          summary: "Gitaly disk space CRITICAL on {{ $labels.instance }}: {{ $value | humanizePercentage }} free"
+          description: >
+            CRITICAL: Less than 5% disk space remaining on Gitaly data volume
+            on {{ $labels.instance }}. Git pushes will start failing.
+            Immediate action required: expand volume or remove orphan repos.
+          runbook_url: "https://wiki.example.com/runbooks/gitaly-disk-space-critical"
+
+      # ── Alert: Gitaly Repository Housekeeping Failures ────────────────────
+      - alert: GitalyHousekeepingFailures
+        expr: rate(gitaly_housekeeping_tasks_total{status="failure"}[30m]) > 0
+        for: 15m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "Gitaly housekeeping tasks are failing on {{ $labels.instance }}"
+          description: >
+            Gitaly auto-housekeeping (git gc, repack, write-bitmap) is failing.
+            This will cause repositories to accumulate loose objects over time,
+            degrading performance. Check Gitaly logs for the specific error.
+            Common cause: disk full, permission issues, or corrupt repository.
+          runbook_url: "https://wiki.example.com/runbooks/gitaly-housekeeping-failures"

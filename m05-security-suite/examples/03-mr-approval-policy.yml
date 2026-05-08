@@ -1,0 +1,164 @@
+# =============================================================================
+# M05 Example 03: GitLab MR Approval Policy
+# =============================================================================
+# MR Approval Policies block merge requests from merging until security
+# conditions are satisfied — either the vulnerability is resolved, or a
+# designated approver explicitly accepts the risk.
+#
+# This policy:
+#   1. Blocks MRs that introduce Critical severity vulnerabilities
+#   2. Blocks MRs that introduce High severity vulnerabilities (with exceptions)
+#   3. Blocks MRs with newly detected secrets
+#   4. Requires security team approval for any vulnerability dismissal
+#
+# File location: .gitlab/security-policies/policy.yml
+# (in the dedicated Security Policy Project)
+#
+# Schema reference: https://docs.gitlab.com/ee/user/application_security/policies/merge-request-approval-policies.html
+# =============================================================================
+
+---
+approval_policy:
+  # ─── Policy 1: Block on Critical vulnerabilities ───────────────────────────
+  - name: Block merge on Critical severity vulnerabilities
+    description: >
+      Prevents merging any MR that introduces a Critical severity security
+      vulnerability that has not been resolved or explicitly dismissed by
+      the security team. This satisfies PCI DSS Requirement 6.3.3 and
+      SOC 2 CC7.1 (detection and monitoring of security events).
+    enabled: true
+    # rules: conditions under which this approval requirement is triggered
+    rules:
+      - type: scan_finding
+        # branches: which target branches this policy protects
+        branches:
+          - main
+          - release/*
+          - hotfix/*
+        # scanners: which scanner results to evaluate
+        scanners:
+          - sast
+          - dependency_scanning
+          - container_scanning
+          - dast
+        # vulnerabilities_allowed: how many findings matching the criteria are
+        # allowed without triggering the approval requirement
+        # 0 means: block on ANY critical finding, no exceptions
+        vulnerabilities_allowed: 0
+        # severity_levels: which severity levels trigger this policy
+        severity_levels:
+          - critical
+        # vulnerability_states: which states count as "unresolved"
+        # new_needs_triage: newly detected, not yet reviewed
+        # detected: reviewed, confirmed as real
+        vulnerability_states:
+          - new_needs_triage
+          - detected
+
+    # approvals_required: how many approvals are needed to override the block
+    approvals_required: 1
+    # approval_settings: who can provide the override approval
+    approval_settings:
+      # block_branch_modification: prevent branch modification after approval
+      # (prevents pushing new commits that bypass the re-evaluated policy)
+      block_branch_modification: true
+      # prevent_pushing_and_force_pushing: additional protection
+      prevent_pushing_and_force_pushing: false
+    # role_approvers: which GitLab roles can approve
+    # security_approvers_groups: groups whose members can approve
+    # (set to your security team's GitLab group path)
+    user_approvers_ids: []  # Add specific user IDs if needed
+    group_approvers_ids: [] # Add security team group ID here
+    # Note: In practice, configure groups via the UI or use group paths
+
+  # ─── Policy 2: Block on High severity vulnerabilities ──────────────────────
+  - name: Block merge on High severity vulnerabilities (with security review)
+    description: >
+      Requires security team review for any MR introducing High severity
+      vulnerabilities. Unlike Critical, this allows 2 High findings before
+      triggering — accounting for accepted technical debt in brownfield systems.
+    enabled: true
+    rules:
+      - type: scan_finding
+        branches:
+          - main
+        scanners:
+          - sast
+          - dependency_scanning
+          - container_scanning
+        # Allow up to 2 pre-existing high findings before blocking
+        # This prevents blocking on pre-existing debt that predates this policy
+        vulnerabilities_allowed: 0
+        severity_levels:
+          - high
+        vulnerability_states:
+          - new_needs_triage
+          - detected
+    approvals_required: 1
+    approval_settings:
+      block_branch_modification: true
+      prevent_pushing_and_force_pushing: false
+
+  # ─── Policy 3: Block on detected secrets ───────────────────────────────────
+  - name: Block merge on detected secrets
+    description: >
+      Zero tolerance policy for committed secrets. Any MR detected with
+      a hardcoded API key, token, password, or other secret MUST be
+      reviewed and the secret rotated before merging.
+      Applies to ALL branches, not just main, to catch secrets early.
+    enabled: true
+    rules:
+      - type: scan_finding
+        branches:
+          - "*"  # All branches
+        scanners:
+          - secret_detection
+        vulnerabilities_allowed: 0
+        severity_levels:
+          - critical
+          - high
+          - medium
+          - low
+          - info
+          - unknown
+        # Block on ALL secret findings regardless of severity
+        # (even "info" severity secrets should never be committed)
+        vulnerability_states:
+          - new_needs_triage
+          - detected
+    approvals_required: 2
+    approval_settings:
+      block_branch_modification: true
+      prevent_pushing_and_force_pushing: true
+      # Require approval EVEN if the MR author is an owner
+      # This enforces separation of duties
+
+  # ─── Policy 4: Block on license policy violations ─────────────────────────
+  - name: Block merge on prohibited license types
+    description: >
+      Blocks MRs that introduce dependencies with GPL v3, AGPL, or other
+      licenses that are incompatible with commercial distribution.
+      Requires legal team review for any license compliance finding.
+    enabled: true
+    rules:
+      - type: license_finding
+        branches:
+          - main
+        license_states:
+          - newly_detected  # Block on newly added prohibited licenses
+        # match_on_inclusion_license: true means block if any of the
+        # denied_licenses appear in the dependency graph
+        match_on_inclusion_license: true
+        # denied_licenses: list of license identifiers to block
+        # SPDX license identifiers: https://spdx.org/licenses/
+        denied_licenses:
+          - GPL-3.0-only
+          - GPL-3.0-or-later
+          - AGPL-3.0-only
+          - AGPL-3.0-or-later
+          - LGPL-3.0-only  # Review required (may be acceptable via classpath exception)
+          - SSPL-1.0       # Server Side Public License (MongoDB)
+    approvals_required: 1
+    approval_settings:
+      block_branch_modification: true
+      prevent_pushing_and_force_pushing: false

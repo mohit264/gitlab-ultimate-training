@@ -1,0 +1,152 @@
+# =============================================================================
+# Lab 3 Solution: Scan Execution Policy
+# =============================================================================
+# This Security Policy enforces mandatory security scans at the GROUP LEVEL
+# for all projects under the SOC2-Production compliance umbrella.
+#
+# IMPORTANT: This is a SCAN EXECUTION POLICY — not a .gitlab-ci.yml.
+# It lives in a dedicated SECURITY POLICY PROJECT linked to the group.
+#
+# HOW TO SET UP:
+#   1. Create a project: <yourgroup>/security-policy-project
+#   2. Place this file at: .gitlab/security-policies/policy.yml
+#   3. Go to your group > Security & Compliance > Policies
+#   4. Click "Edit policy project"
+#   5. Select or link your security-policy-project
+#   6. The policies in this file take effect immediately for all projects in the group
+#
+# RELATIONSHIP TO COMPLIANCE PIPELINE:
+#   - Compliance Pipeline: enforces that scans RUN (CI job injection)
+#   - Scan Execution Policy: also enforces that scans RUN (policy-level enforcement)
+#   - MR Approval Policy: enforces GATES on merge based on scan RESULTS
+#
+#   In a production setup, use ALL THREE for defence in depth.
+#
+# FILE SCHEMA: https://docs.gitlab.com/ee/user/application_security/policies/scan-execution-policies.html
+# =============================================================================
+
+---
+scan_execution_policy:
+  # ===========================================================================
+  # Policy 1: SAST and Secret Detection on ALL branches
+  # Rationale: Detect vulnerabilities and secrets in every commit,
+  # not just those targeting the main branch.
+  # SOC 2 Controls: CC6.8 (malicious software protection), CC6.1 (access control)
+  # ===========================================================================
+  - name: "SOC2 - SAST and Secret Detection on all branches"
+    description: >
+      Mandatory SAST and Secret Detection scans on every pipeline for all
+      projects with the SOC2-Production compliance framework applied.
+      Policy owner: Security Team. Last reviewed: 2026-05.
+    enabled: true
+    rules:
+      # Run on any branch pipeline (push-triggered)
+      - type: pipeline
+        branches:
+          - "*"   # All branches
+    actions:
+      - scan: sast
+        variables:
+          # Exclude test code — focus on production code paths
+          SAST_EXCLUDED_PATHS: "tests/, spec/, test/, *.test.py"
+          # Run all applicable SAST analyzers for the detected languages
+          SAST_DEFAULT_ANALYZERS: ""
+
+      - scan: secret_detection
+        variables:
+          # Historical scan: check entire git history, not just new commits
+          # This catches secrets committed before this policy was active
+          SECRET_DETECTION_HISTORIC_SCAN: "true"
+          SECRET_DETECTION_EXCLUDED_PATHS: "tests/"
+
+  # ===========================================================================
+  # Policy 2: Full scanner suite on MRs targeting protected branches
+  # Rationale: Before any code reaches main or release branches, run all
+  # applicable scanners to catch vulnerabilities before they enter production.
+  # SOC 2 Controls: CC7.1 (detection), CC8.1 (change management)
+  # ===========================================================================
+  - name: "SOC2 - Full scan on MRs to main and release branches"
+    description: >
+      Runs the complete set of applicable security scanners on all merge
+      requests targeting main or release/* branches. This is the final
+      security gate before code enters the production delivery path.
+    enabled: true
+    rules:
+      - type: pipeline
+        branches:
+          - main
+          - release/*
+          - hotfix/*
+    actions:
+      - scan: sast
+        variables:
+          SAST_EXCLUDED_PATHS: "tests/, spec/"
+
+      - scan: secret_detection
+        variables:
+          SECRET_DETECTION_HISTORIC_SCAN: "true"
+
+      - scan: dependency_scanning
+        variables:
+          # Auto-detect package manager based on manifest files present
+          DS_DEFAULT_ANALYZERS: ""
+
+      - scan: license_scanning
+
+      - scan: container_scanning
+        variables:
+          # Scan the container image built in this pipeline
+          # CS_IMAGE defaults to $CI_APPLICATION_REPOSITORY:$CI_APPLICATION_TAG
+          # Override if your image is built with a different naming convention:
+          CS_IMAGE: $CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA
+          CS_SEVERITY_THRESHOLD: "medium"
+
+  # ===========================================================================
+  # Policy 3: Nightly DAST against staging
+  # Rationale: Run dynamic scanning against a live environment nightly to catch
+  # runtime vulnerabilities that SAST cannot detect (misconfigured headers,
+  # authentication bypass, etc.)
+  # SOC 2 Controls: CC7.1 (detection and monitoring)
+  # ===========================================================================
+  - name: "SOC2 - Nightly DAST scan on staging"
+    description: >
+      Scheduled nightly DAST scan against the staging environment.
+      Requires DAST_WEBSITE CI variable set at the project level.
+      Runs at approximately 02:00 UTC (configured in project CI Schedules).
+    enabled: true
+    rules:
+      # Only run on scheduled pipelines (not on every push)
+      - type: schedule
+        branches:
+          - main
+    actions:
+      - scan: dast
+        variables:
+          # DAST_WEBSITE: set this in the project's CI/CD variables
+          # (the URL of the staging environment to probe)
+          DAST_WEBSITE: $DAST_TARGET_URL   # Group-level variable: staging URL
+          DAST_FULL_SCAN_ENABLED: "true"   # Full scan for nightly runs
+          # Authentication for scanning authenticated endpoints:
+          DAST_AUTH_URL: $DAST_AUTH_URL
+          DAST_USERNAME: $DAST_SCAN_USER
+          DAST_PASSWORD: $DAST_SCAN_PASSWORD
+
+  # ===========================================================================
+  # Policy 4: Dependency Scanning on dependency file changes
+  # Rationale: Alert on newly introduced vulnerable dependencies immediately
+  # when package manifests change, not just on scheduled scans.
+  # ===========================================================================
+  - name: "SOC2 - Dependency scan on package manifest changes"
+    description: >
+      Runs Dependency Scanning whenever package manifest files change in an MR.
+      This provides immediate feedback on newly introduced vulnerable dependencies.
+    enabled: true
+    rules:
+      - type: pipeline
+        branches:
+          - main
+          - develop
+    actions:
+      - scan: dependency_scanning
+        variables:
+          DS_DEFAULT_ANALYZERS: ""
